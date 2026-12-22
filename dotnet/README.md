@@ -81,6 +81,11 @@ it listens.
 When Bonjour can't see a device, connect to its address with
 `communicator.ConnectAsync(host, port)`.
 
+Windows limits the names that this computer can advertise. A dot becomes a hyphen, so "PC No. 1"
+is advertised as "PC No- 1". If a name has letters outside ASCII, Windows advertises all of it in
+lower case. Once devices connect, `connection.Peer.Name` has the exact name. Names of other devices
+aren't changed.
+
 ### Sending and receiving
 
 ```csharp
@@ -184,8 +189,11 @@ send messages over real TCP connections on this machine. `scripts/test-interop.s
 root of the repository, runs the Swift package against the sample to check that the two
 implementations work together. It needs a Mac with both Xcode and the .NET SDK.
 
+GitHub runs the tests on Windows and Linux with .NET's own ML-KEM, and they also check
+BouncyCastle's. On Windows, they also advertise devices with Bonjour and find them again on the same
+computer, and find imitations of Apple devices.
+
 ## What has not been tested
 
-The Bonjour code in `src/Communicate/Discovery` calls Windows APIs, so it has only been
-compiled, not run. Everything else runs in the tests above. GitHub
-runs them on Windows and Linux with .NET's own ML-KEM, and they also check BouncyCastle's.
+Nobody has yet used Bonjour to find a real iPhone, iPad or Mac from a Windows PC, or a Windows PC
+from one of them.

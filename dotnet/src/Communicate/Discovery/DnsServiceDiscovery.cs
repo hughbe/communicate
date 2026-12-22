@@ -60,7 +60,7 @@ internal static class DnsServiceDiscovery
 
         public Registration(string name, ServiceType serviceType, int port, IReadOnlyDictionary<string, string> txtRecord)
         {
-            var instanceName = $"{DnsNames.EscapeInstanceName(name)}.{serviceType.QueryName}";
+            var instanceName = $"{DnsNames.AdvertisedName(name)}.{serviceType.QueryName}";
             var hostName = $"{Dns.GetHostName()}.local";
             var keys = txtRecord.Keys.ToArray();
             var values = keys.Select(key => txtRecord[key]).ToArray();
@@ -216,9 +216,22 @@ internal static class DnsServiceDiscovery
                 {
                     if (record->wType == Native.DNS_TYPE_PTR && record->pNameHost is not null)
                     {
-                        browser.Found(new string(record->pNameHost), isRemoved: record->dwTtl == 0);
+                        var fullName = new string(record->pNameHost);
+                        if (record->dwTtl == 0)
+                        {
+                            browser.Removed(fullName);
+                        }
+                        else
+                        {
+                            browser.Found(fullName, browser.ReadPeer(fullName, records));
+                        }
                     }
                 }
+            }
+#pragma warning disable CA1031 // An exception must not escape into native code.
+            catch (Exception)
+#pragma warning restore CA1031
+            {
             }
             finally
             {
@@ -229,7 +242,75 @@ internal static class DnsServiceDiscovery
             }
         }
 
-        private void Found(string fullName, bool isRemoved)
+        /// <summary>
+        /// Reads a peer from the records that arrived with its name. Devices normally send all of
+        /// them together. Returns <see langword="null"/> if its port and host name are missing.
+        /// </summary>
+        /// <remarks>
+        /// Looking a device up by name with DnsServiceResolve fails for some names. It splits a
+        /// name at a dot, and it asks for a name with letters outside ASCII in lower case, which
+        /// Apple devices don't recognize as the same name if one of those letters is a capital.
+        /// </remarks>
+        private Peer? ReadPeer(string fullName, Native.DNS_RECORD* records)
+        {
+            if (DnsNames.InstanceName(fullName, serviceType) is not { } name
+                || Native.Find(records, Native.DNS_TYPE_SRV, fullName) is var service && service is null)
+            {
+                return null;
+            }
+            var data = (Native.DNS_SRV_DATA*)&service->pNameHost;
+            var hostName = new string(data->pNameTarget).TrimEnd('.');
+
+            var addresses = new List<IPAddress>();
+            for (var record = records; record is not null; record = record->pNext)
+            {
+                if (record->wType is not (Native.DNS_TYPE_A or Native.DNS_TYPE_AAAA) || !record->HasName(hostName))
+                {
+                    continue;
+                }
+                var address = new IPAddress(new ReadOnlySpan<byte>(&record->pNameHost, record->wType == Native.DNS_TYPE_A ? 4 : 16));
+                // A link-local address needs the network it was found on, which the record doesn't
+                // have. Without any address, Communicator connects to the host name instead.
+                if (!address.IsIPv6LinkLocal && !addresses.Contains(address))
+                {
+                    addresses.Add(address);
+                }
+            }
+
+            var txtRecord = new Dictionary<string, string>();
+            var text = Native.Find(records, Native.DNS_TYPE_TEXT, fullName);
+            if (text is not null)
+            {
+                var strings = (Native.DNS_TXT_DATA*)&text->pNameHost;
+                for (var index = 0; index < strings->dwStringCount; index++)
+                {
+                    var entry = new string((&strings->pStringArray)[index]);
+                    var split = entry.IndexOf('=', StringComparison.Ordinal);
+                    var key = split < 0 ? entry : entry[..split];
+                    // The first entry for a key counts, and an entry without a key is ignored.
+                    if (key.Length > 0)
+                    {
+                        txtRecord.TryAdd(key, split < 0 ? "" : entry[(split + 1)..]);
+                    }
+                }
+            }
+            return new Peer(name, serviceType, hostName, data->wPort, addresses, txtRecord);
+        }
+
+        private void Removed(string fullName)
+        {
+            lock (gate)
+            {
+                // Ignore the result of a lookup that is still running.
+                resolutions.Remove(fullName);
+                if (!disposed && peers.Remove(fullName))
+                {
+                    Publish();
+                }
+            }
+        }
+
+        private void Found(string fullName, Peer? peer)
         {
             lock (gate)
             {
@@ -237,14 +318,21 @@ internal static class DnsServiceDiscovery
                 {
                     return;
                 }
-                if (isRemoved)
+                if (peer is not null)
                 {
-                    // Ignore the result of a lookup that is still running.
                     resolutions.Remove(fullName);
-                    if (peers.Remove(fullName))
+                    // The same answer arrives several times, and once from each network that this
+                    // computer shares with the device. A device that restarted has a new port.
+                    if (peers.TryGetValue(fullName, out var known) && IsSame(known, peer))
                     {
-                        Publish();
+                        if (peer.Addresses.All(known.Addresses.Contains))
+                        {
+                            return;
+                        }
+                        peer = peer with { Addresses = [.. peer.Addresses.Union(known.Addresses)] };
                     }
+                    peers[fullName] = peer;
+                    Publish();
                     return;
                 }
                 if (!peers.ContainsKey(fullName) && !resolutions.ContainsKey(fullName))
@@ -274,6 +362,13 @@ internal static class DnsServiceDiscovery
                 }
             }
         }
+
+        /// <summary>Whether two answers describe the same peer, apart from its addresses.</summary>
+        private static bool IsSame(Peer left, Peer right) =>
+            left.Port == right.Port
+            && string.Equals(left.HostName, right.HostName, StringComparison.OrdinalIgnoreCase)
+            && left.TxtRecord.Count == right.TxtRecord.Count
+            && left.TxtRecord.All(pair => right.TxtRecord.TryGetValue(pair.Key, out var value) && value == pair.Value);
 
         internal ServiceType ServiceType => serviceType;
 
