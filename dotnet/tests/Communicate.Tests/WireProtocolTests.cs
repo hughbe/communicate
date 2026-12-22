@@ -150,13 +150,15 @@ public class MessageTests
 
     [Theory]
     [InlineData("Studio Mac._chat._tcp.local", "Studio Mac")]
-    [InlineData("Studio\\032Mac._chat._tcp.local.", "Studio Mac")]
-    [InlineData("Hall\\.Way._CHAT._tcp.local", "Hall.Way")]
+    [InlineData("Studio Mac._CHAT._tcp.local.", "Studio Mac")]
+    [InlineData("Mac No. 1._chat._tcp.local", "Mac No. 1")]
+    [InlineData("Zoë’s iPhone 🎹._chat._tcp.local", "Zoë’s iPhone 🎹")]
     [InlineData("Other._other._tcp.local", null)]
-    public void Instance_names_are_read_from_full_service_names(string fullName, string? expected) =>
+    [InlineData("._chat._tcp.local", null)]
+    public void Device_names_are_read_from_full_service_names(string fullName, string? expected) =>
         Assert.Equal(expected, DnsNames.InstanceName(fullName, "chat"));
 
     [Fact]
-    public void Dots_in_instance_names_are_escaped() =>
-        Assert.Equal("Hall\\.Way", DnsNames.EscapeInstanceName("Hall.Way"));
+    public void Dots_in_advertised_names_become_hyphens() =>
+        Assert.Equal("PC No- 1", DnsNames.AdvertisedName("PC No. 1"));
 }

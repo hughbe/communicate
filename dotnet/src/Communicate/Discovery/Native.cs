@@ -15,7 +15,11 @@ internal static unsafe partial class Native
     public const uint DNS_QUERY_REQUEST_VERSION1 = 1;
     public const int DNS_REQUEST_PENDING = 9506;
     public const uint ERROR_CANCELLED = 1223;
+    public const ushort DNS_TYPE_A = 1;
     public const ushort DNS_TYPE_PTR = 12;
+    public const ushort DNS_TYPE_TEXT = 16;
+    public const ushort DNS_TYPE_AAAA = 28;
+    public const ushort DNS_TYPE_SRV = 33;
     public const int DnsFreeRecordList = 1;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -73,8 +77,8 @@ internal static unsafe partial class Native
     }
 
     /// <summary>
-    /// DNS_RECORDW, with only the PTR member of the data union, which is the only record type
-    /// the browse callback reads.
+    /// DNS_RECORDW, with only the PTR member of the data union. The data of other types starts at
+    /// the same place, which is the address of <see cref="pNameHost"/>.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     public struct DNS_RECORD
@@ -87,6 +91,41 @@ internal static unsafe partial class Native
         public uint dwTtl;
         public uint dwReserved;
         public char* pNameHost;
+
+        public readonly bool HasName(string name) =>
+            pName is not null && string.Equals(new string(pName).TrimEnd('.'), name.TrimEnd('.'), StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>The first current record in a list with a type and name, or <see langword="null"/>.</summary>
+    public static DNS_RECORD* Find(DNS_RECORD* records, ushort type, string name)
+    {
+        for (var record = records; record is not null; record = record->pNext)
+        {
+            if (record->wType == type && record->dwTtl > 0 && record->HasName(name))
+            {
+                return record;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>The data of a DNS_TYPE_SRV record.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DNS_SRV_DATA
+    {
+        public char* pNameTarget;
+        public ushort wPriority;
+        public ushort wWeight;
+        public ushort wPort;
+        public ushort Pad;
+    }
+
+    /// <summary>The data of a DNS_TYPE_TEXT record. The array has <see cref="dwStringCount"/> strings.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DNS_TXT_DATA
+    {
+        public uint dwStringCount;
+        public char* pStringArray;
     }
 
     [LibraryImport(DnsApi, SetLastError = true)]

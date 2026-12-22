@@ -1,46 +1,28 @@
-using System.Text;
-
 namespace Communicate.Discovery;
 
-/// <summary>Converts between instance names and DNS-SD service names.</summary>
+/// <summary>Converts between device names and the service names that Windows' DNS-SD functions use.</summary>
+/// <remarks>
+/// Those functions don't use the escapes that DNS has for dots inside a name. They report a device
+/// called "Mac No. 1" as <c>Mac No. 1._chat._tcp.local</c>, and they treat a backslash as an
+/// ordinary character.
+/// </remarks>
 internal static class DnsNames
 {
-    /// <summary>Escapes dots and backslashes in an instance name, as DNS-SD requires.</summary>
-    internal static string EscapeInstanceName(string name) =>
-        name.Replace("\\", "\\\\", StringComparison.Ordinal).Replace(".", "\\.", StringComparison.Ordinal);
+    /// <summary>
+    /// The name to advertise for a device. Windows would split a name at a dot and advertise a
+    /// broken service, so dots become hyphens. Devices learn the exact name when they connect.
+    /// </summary>
+    internal static string AdvertisedName(string name) => name.Replace('.', '-');
 
     /// <summary>
-    /// Takes the instance name from a full service name such as <c>Studio\ Mac._chat._tcp.local.</c>,
-    /// undoing DNS escapes such as <c>\.</c> and <c>\032</c>.
+    /// Takes the device's name from a full service name such as <c>Studio Mac._chat._tcp.local</c>.
     /// </summary>
     internal static string? InstanceName(string fullName, ServiceType serviceType)
     {
         var suffix = "." + serviceType.QueryName;
         var trimmed = fullName.TrimEnd('.');
-        if (!trimmed.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
-        var escaped = trimmed[..^suffix.Length];
-        var bytes = new List<byte>();
-        for (var index = 0; index < escaped.Length; index++)
-        {
-            if (escaped[index] == '\\' && index + 3 < escaped.Length && char.IsAsciiDigit(escaped[index + 1])
-                && char.IsAsciiDigit(escaped[index + 2]) && char.IsAsciiDigit(escaped[index + 3]))
-            {
-                bytes.Add(byte.Parse(escaped.AsSpan(index + 1, 3), provider: null));
-                index += 3;
-            }
-            else if (escaped[index] == '\\' && index + 1 < escaped.Length)
-            {
-                index++;
-                bytes.AddRange(Encoding.UTF8.GetBytes(escaped[index].ToString()));
-            }
-            else
-            {
-                bytes.AddRange(Encoding.UTF8.GetBytes(escaped[index].ToString()));
-            }
-        }
-        return Encoding.UTF8.GetString(bytes.ToArray());
+        return trimmed.Length > suffix.Length && trimmed.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
+            ? trimmed[..^suffix.Length]
+            : null;
     }
 }
