@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/samples/">
+    <Project Path="samples/CommunicateChat/CommunicateChat.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/Communicate/Communicate.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Communicate.Tests/Communicate.Tests.csproj" />
+  </Folder>
+</Solution>

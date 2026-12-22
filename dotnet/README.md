@@ -1,0 +1,156 @@
+# Communicate for .NET
+
+This library lets a Windows PC find and talk to devices running Communicate: iPhones, iPads,
+Macs and Apple Vision Pro using the Swift package, and other PCs using this library. It speaks
+version 2 of the [Communicate protocol](../swift/Sources/Communicate/Communicate.docc/Protocol.md).
+
+```csharp
+using Communicate;
+
+var communicator = new Communicator("chat");
+
+// Accept connections and print what arrives.
+await communicator.PublishAsync(async (connection, cancellationToken) =>
+{
+    await foreach (var message in connection.ReceiveAllAsync(cancellationToken))
+    {
+        Console.WriteLine($"{connection}: {message.Text ?? message.ToString()}");
+    }
+});
+```
+
+```csharp
+// Find a device and send it a file.
+await foreach (var peers in communicator.BrowseAsync())
+{
+    if (peers.Count == 0)
+    {
+        continue;
+    }
+    await using var connection = await communicator.ConnectAsync(peers[0]);
+    await connection.SendAsync(await Message.FromFileAsync(@"C:\Photos\beach.jpg"));
+    await connection.FinishAsync(); // Says goodbye and waits until the device has everything.
+    break;
+}
+```
+
+## Requirements
+
+- .NET 8 or later.
+- Windows 10 or later for Bonjour discovery and advertising. The library uses the DNS-SD
+  functions built into Windows, so there is nothing else to install.
+
+Connecting by address and accepting connections without Bonjour work on any operating system
+.NET supports. The tests connect this way.
+
+## Using the library
+
+### Service types
+
+Devices find each other by a Bonjour service type. Use the same one as your app's Swift
+version, which lists it under `NSBonjourServices` in its Info.plist. `"chat"` and
+`"_chat._tcp"` are the same type.
+
+### Accepting connections
+
+`PublishAsync` listens on a TCP port, advertises it with Bonjour, and calls your handler for
+each connection. It runs until its cancellation token is cancelled. When a handler returns, the
+communicator says goodbye on that connection and waits for the other side to finish.
+
+Pass `PublishOptions` to choose a port, publish a TXT record, or turn off Bonjour:
+
+```csharp
+await communicator.PublishAsync(handler, new PublishOptions
+{
+    Port = 52000,
+    TxtRecord = new Dictionary<string, string> { ["room"] = "Kitchen" },
+    Listening = port => Console.WriteLine($"Listening on port {port}"),
+}, cancellationToken);
+```
+
+Windows Firewall asks the user whether to allow the app to accept connections the first time
+it listens.
+
+### Finding devices
+
+`BrowseAsync` yields the full list of devices, sorted by name, every time it changes. Each
+`Peer` has a name, host name, port, IP addresses and TXT record. Pass it to `ConnectAsync`.
+When Bonjour can't see a device, connect to its address with
+`communicator.ConnectAsync(host, port)`.
+
+### Sending and receiving
+
+```csharp
+await connection.SendAsync(Message.FromText("Hello"));
+await connection.SendAsync(Message.FromJson(new Score("Ana", 12)));
+await connection.SendAsync(Message.FromImage(pngBytes));
+await connection.SendAsync(await Message.FromFileAsync(path));
+await connection.SendAsync(new Message("com.example.chess-move", moveBytes,
+    metadata: new Dictionary<string, string> { ["game"] = gameId }));
+```
+
+A message's `ContentType` is an Apple uniform type identifier. `ContentTypes` has constants
+for common ones and maps file extensions to them. Several threads can send on one connection
+at once.
+
+`ReceiveAllAsync` yields messages until the other side says goodbye. To report progress for
+large messages, call `ReceiveAsync` with an `IProgress<Transfer>`. `ReceiveAsync` returns
+`null` after the other side's goodbye, and throws `ProtocolException` if the other side breaks
+the protocol or disconnects without saying goodbye.
+
+### Closing
+
+Call `CloseAsync` when this side has nothing more to send. Keep receiving until the other side
+says goodbye too, then call `FinishAsync`, which waits until the other side has read
+everything this side sent, and dispose the connection.
+
+Wait for your sends to finish before you call `CloseAsync`. Sending on a closed connection
+throws `InvalidOperationException`. Cancelling a send partway through also closes the
+connection, because the other side couldn't make sense of what followed.
+
+### Limiting the size of messages
+
+A message is held in memory until all of it has arrived. If your app accepts connections from
+devices you don't trust, set the largest message it needs:
+
+```csharp
+var communicator = new Communicator("chat") { MaximumMessageSize = 10_000_000 };
+```
+
+A connection to a device that tries to send more fails with `ProtocolError.MessageTooLarge`.
+
+### Native AOT
+
+The library is trimming- and AOT-compatible. `Message.FromJson` and `Message.ReadJson` have
+overloads that take a `JsonTypeInfo<T>` from a `JsonSerializerContext` for AOT apps.
+
+## Sample
+
+`samples/CommunicateChat` is a command-line chat that talks to other copies of itself and to
+the Swift package's `CommunicateDemo` Mac app. Both use the `communicate-demo` service type.
+
+```bash
+dotnet run --project samples/CommunicateChat -- listen
+```
+
+```bash
+dotnet run --project samples/CommunicateChat -- connect 192.168.1.20 52000
+```
+
+Run it with no arguments to see every command.
+
+## Tests
+
+```bash
+dotnet test
+```
+
+The tests check the exact bytes a connection writes against the protocol specification, and
+send messages over real TCP connections on this machine. `scripts/test-interop.sh`, at the
+root of the repository, runs the Swift package against the sample to check that the two
+implementations work together. It needs a Mac with both Xcode and the .NET SDK.
+
+## What has not been tested
+
+The Bonjour code in `src/Communicate/Discovery` calls Windows APIs, so it has only been
+compiled, not run. Everything else runs in the tests above.

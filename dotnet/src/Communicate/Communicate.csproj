@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsAotCompatible>true</IsAotCompatible>
+
+    <PackageId>Communicate</PackageId>
+    <Version>2.0.0</Version>
+    <Authors>Hugh Bellamy</Authors>
+    <Description>Find nearby devices with Bonjour and send them text, images, files and data. Talks to the Communicate Swift package on iPhone, iPad, Mac and Apple Vision Pro.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/hughbe/Communicate</PackageProjectUrl>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <InternalsVisibleTo Include="Communicate.Tests" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,160 @@
+import CommunicateUI
+import Foundation
+import Network
+import Testing
+@testable import Communicate
+
+/// Checks that connections behave when the other device misbehaves, stalls or disappears.
+@Suite("Robustness", .timeLimit(.minutes(1)))
+struct RobustnessTests {
+    @Test("A message in many small chunks is put together without copying it for every chunk")
+    func manyChunks() throws {
+        var assembler = MessageAssembler()
+        let header = try JSONSerialization.data(withJSONObject: ["id": 1, "contentType": "public.data", "length": 32 << 20])
+        _ = try assembler.add(type: .header, value: header)
+        let chunk = Data([0, 0, 0, 1]) + Data(repeating: 7, count: 1024)
+        let start = ContinuousClock.now
+        var message: Message?
+        for _ in 0..<(32 << 10) {
+            if case .message(let complete) = try assembler.add(type: .chunk, value: chunk) { message = complete }
+        }
+        #expect(message?.content.count == 32 << 20)
+        // Copying each time would move 500 GB, which takes minutes.
+        #expect(ContinuousClock.now - start < .seconds(15))
+    }
+
+    @Test("Content types that aren't valid identifiers are accepted", arguments: ["", " ", "/", "é", "text/plain"])
+    func oddContentTypes(type: String) throws {
+        var assembler = MessageAssembler()
+        let header = try JSONSerialization.data(withJSONObject: ["id": 1, "contentType": type, "length": 0])
+        guard case .message = try assembler.add(type: .header, value: header) else {
+            Issue.record("An empty message is complete after its header.")
+            return
+        }
+    }
+
+    @Test("finish(timeout:) returns on time when the other side has stopped reading")
+    func stalledPeer() async throws {
+        try await withThrowingTaskGroup { group in
+            let port = try await startRawServer(in: &group) { _ in
+                try await Task.sleep(for: .seconds(30))
+            }
+            let connection = Connection(host: "127.0.0.1", port: port)
+            // Far more than the TCP buffers hold, so sending blocks.
+            let sending = Task { try await connection.send(.data(Data(count: 64 << 20))) }
+            try await Task.sleep(for: .milliseconds(500))
+            let start = ContinuousClock.now
+            await connection.finish(timeout: .seconds(1))
+            #expect(ContinuousClock.now - start < .seconds(5))
+            sending.cancel()
+            _ = await sending.result
+            group.cancelAll()
+        }
+    }
+
+    @Test("A cancelled receive throws CancellationError")
+    func cancelledReceive() async throws {
+        try await withThrowingTaskGroup { group in
+            let port = try await startServer(in: &group) { connection in
+                while try await connection.receive() != nil {}
+            }
+            let connection = Connection(host: "127.0.0.1", port: port)
+            try await connection.send(.text("Hello"))
+            let receiving = Task { try await connection.receive() }
+            try await Task.sleep(for: .milliseconds(200))
+            receiving.cancel()
+            await #expect(throws: CancellationError.self) { try await receiving.value }
+            group.cancelAll()
+        }
+    }
+
+    @Test("Sending after close throws instead of losing the message")
+    func sendAfterClose() async throws {
+        try await withThrowingTaskGroup { group in
+            let port = try await startServer(in: &group) { connection in
+                while try await connection.receive() != nil {}
+            }
+            let connection = Connection(host: "127.0.0.1", port: port)
+            await connection.close()
+            await #expect(throws: ConnectionError.closed) { try await connection.send(.text("Too late")) }
+            group.cancelAll()
+        }
+    }
+
+    @Test("A connection refuses messages larger than its limit")
+    func maximumMessageSize() async throws {
+        try await withThrowingTaskGroup { group in
+            let port = try await startServer(in: &group) { connection in
+                try await connection.send(.data(Data(count: 1000)))
+                try await connection.send(.data(Data(count: 1001)))
+            }
+            let connection = Connection(host: "127.0.0.1", port: port, maximumMessageSize: 1000)
+            #expect(try await connection.receive()?.content.count == 1000)
+            await #expect(throws: ProtocolError.messageTooLarge) { try await connection.receive() }
+            group.cancelAll()
+        }
+    }
+}
+
+/// Runs two sessions against each other over Bonjour on this machine.
+@MainActor
+@Suite("Session", .serialized, .timeLimit(.minutes(1)))
+struct SessionTests {
+    private func eventually(_ what: Comment, _ condition: () -> Bool) async {
+        for _ in 0..<500 {
+            if condition() { return }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        Issue.record(what)
+    }
+
+    @Test("Sessions find each other, exchange messages and disconnect without errors")
+    func conversation() async throws {
+        let type = ServiceType("cmt\(UInt16.random(in: 1000...9999))")
+        let host = CommunicationSession(serviceType: type, name: "Host")
+        let guest = CommunicationSession(serviceType: type, name: "Guest")
+        host.startHosting()
+        // Stopping and starting again straight away must leave the session hosting.
+        host.stopHosting()
+        host.startHosting()
+        guest.startBrowsing()
+        await eventually("The guest never found the host.") { !guest.peers.isEmpty }
+        #expect(host.isHosting)
+        if case .ready = host.hostingState {} else { Issue.record("Hosting state is \(String(describing: host.hostingState)).") }
+
+        let connection = guest.connect(to: try #require(guest.peers.first))
+        await guest.send(.text("Hello"), to: connection)
+        await eventually("The message never arrived.") { host.log.first?.message.text == "Hello" }
+        await host.send(.text("Hi"))
+        await eventually("The reply never arrived.") { guest.log.contains { $0.message.text == "Hi" } }
+
+        // The device that accepted the connection can end it too.
+        host.disconnect(try #require(host.connections.first))
+        await eventually("The connections never closed.") { host.connections.isEmpty && guest.connections.isEmpty }
+        host.stop()
+        guest.stop()
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(!host.isHosting && host.hostingState == nil)
+        #expect(!guest.isBrowsing && guest.peers.isEmpty)
+        #expect(host.lastError == nil)
+        #expect(guest.lastError == nil)
+    }
+
+    @Test("Stopping hosting closes accepted connections without reporting an error on the host")
+    func stopWhileConnected() async throws {
+        let type = ServiceType("cmt\(UInt16.random(in: 1000...9999))")
+        let host = CommunicationSession(serviceType: type, name: "Host")
+        let guest = CommunicationSession(serviceType: type, name: "Guest")
+        host.startHosting()
+        guest.startBrowsing()
+        await eventually("The guest never found the host.") { !guest.peers.isEmpty }
+        let connection = guest.connect(to: try #require(guest.peers.first))
+        await guest.send(.text("Hello"), to: connection)
+        await eventually("The message never arrived.") { !host.log.isEmpty }
+        host.stopHosting()
+        await eventually("The host kept the connection.") { host.connections.isEmpty }
+        await eventually("The guest kept the connection.") { guest.connections.isEmpty }
+        #expect(host.lastError == nil)
+        guest.stop()
+    }
+}
