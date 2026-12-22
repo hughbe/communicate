@@ -47,7 +47,9 @@ struct ContentView: View {
         } message: {
             Text(session.lastError ?? "")
         }
-        .onChange(of: session.connections.count) { old, new in
+        // A device that is being connected to again still counts, so that its return doesn't move the
+        // user to the messages.
+        .onChange(of: session.connections.count + session.reconnections.count) { old, new in
             if new > old { column = .detail }
         }
         .onChange(of: isVisible) { updateHosting() }
@@ -81,6 +83,15 @@ struct ConnectionPanel: View {
                     .buttonStyle(.plain)
                     .accessibilityHint("Shows the messages")
                     Button("Disconnect") { session.disconnect(connection) }
+                }
+            }
+            ForEach(session.reconnections) { reconnection in
+                HStack {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Reconnecting to \(reconnection.device.displayName)…")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Cancel") { session.cancel(reconnection) }
                 }
             }
             ForEach(session.pendingConnections) { connection in

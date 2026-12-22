@@ -2,11 +2,11 @@ import Communicate
 import CommunicateUI
 import SwiftUI
 
-/// A small app that hosts or joins other Communicate devices and exchanges text, images and files
-/// with them.
+/// A small app that hosts or joins other Communicate devices and exchanges text, photos,
+/// videos, sound recordings and files with them.
 ///
-/// On a Mac, run it with `swift run CommunicateDemo`. For an iPhone or iPad, open
-/// `swift/Demo/CommunicateDemo.xcodeproj`, which builds the same files.
+/// On a Mac, run it with `swift run CommunicateDemo`. For an iPhone or iPad, or to use the camera and
+/// microphone on a Mac, open `swift/Demo/CommunicateDemo.xcodeproj`, which builds the same files.
 @main
 struct CommunicateDemoApp: App {
     @State private var session = CommunicationSession.demo()

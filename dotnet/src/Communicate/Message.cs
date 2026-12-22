@@ -95,6 +95,12 @@ public sealed record Message
     /// <summary>Whether the content is an image.</summary>
     public bool IsImage => ContentTypes.IsImage(ContentType);
 
+    /// <summary>Whether the content is sound without a picture.</summary>
+    public bool IsAudio => ContentTypes.IsAudio(ContentType);
+
+    /// <summary>Whether the content is a video.</summary>
+    public bool IsVideo => ContentTypes.IsVideo(ContentType);
+
     /// <summary>Deserializes the content as JSON.</summary>
     [RequiresUnreferencedCode("JSON deserialization of arbitrary types needs reflection. Use the JsonTypeInfo overload in trimmed or native AOT apps.")]
     [RequiresDynamicCode("JSON deserialization of arbitrary types needs reflection. Use the JsonTypeInfo overload in trimmed or native AOT apps.")]

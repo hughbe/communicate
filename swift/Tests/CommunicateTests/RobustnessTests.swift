@@ -1,8 +1,8 @@
-import CommunicateUI
 import Foundation
 import Network
 import Testing
 @testable import Communicate
+@testable import CommunicateUI
 
 /// Checks that connections behave when the other device misbehaves, stalls or disappears.
 @Suite("Robustness", .timeLimit(.minutes(1)))
@@ -106,6 +106,28 @@ struct SessionTests {
             try? await Task.sleep(for: .milliseconds(20))
         }
         Issue.record(what)
+    }
+
+    @Test("A session leaves itself out of the peers, even when Bonjour lists it without its details")
+    func ownPeer() {
+        let session = CommunicationSession(serviceType: "test", name: "Me")
+        func peer(_ name: String, session: String?) -> Peer {
+            Peer(
+                name: name,
+                serviceType: "_test._tcp",
+                domain: "local.",
+                txtRecord: session.map { ["session": $0] } ?? [:],
+                endpoint: .hostPort(host: "127.0.0.1", port: 1)
+            )
+        }
+        let other = peer("Other", session: "another session")
+        let plain = peer("PC", session: nil)
+        #expect(session.others(in: [other, plain, peer("Me", session: session.sessionID)]) == [other, plain])
+        #expect(session.others(in: [plain, peer("Me", session: nil)]) == [plain])
+        // Another device can use the name later.
+        let namesake = peer("Me", session: "another session")
+        #expect(session.others(in: [namesake]) == [namesake])
+        #expect(session.others(in: [peer("Me", session: nil)]).count == 1)
     }
 
     @Test("Sessions find each other, exchange messages and disconnect without errors")

@@ -182,6 +182,37 @@ Wait for your sends to finish before you call `CloseAsync`. Sending on a closed 
 throws `InvalidOperationException`. Cancelling a send partway through also closes the
 connection, because the other side couldn't make sense of what followed.
 
+### Connecting again after a drop
+
+A connection drops when a device leaves the network, goes to sleep or quits the app. The device that
+made the connection can make it again:
+
+```csharp
+while (true)
+{
+    try
+    {
+        await foreach (var message in connection.ReceiveAllAsync())
+        {
+            Console.WriteLine(message.Text);
+        }
+        break; // The other device said goodbye.
+    }
+    catch (Exception exception) when (Connection.IsDrop(exception))
+    {
+        var dropped = connection;
+        connection = await dropped.ReconnectAsync(trustedDevices);
+        await dropped.DisposeAsync();
+    }
+}
+```
+
+It tries at once, then waits 1, 2, 4, 8 and at most 15 seconds between tries, and gives up after 12.
+Pass a `ReconnectionPolicy` to change that. It never asks the user for a code. If a different device
+answers, or one of the two no longer trusts the other, it throws a `ReconnectionException`.
+
+Messages aren't sent again, and one that you sent just before the drop may not have arrived.
+
 ### Limiting the size of messages
 
 A message is held in memory until all of it has arrived. If your app accepts connections from
