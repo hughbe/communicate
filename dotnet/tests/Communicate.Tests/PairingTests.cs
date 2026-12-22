@@ -481,6 +481,33 @@ public class PairingTests
     }
 
     [Fact]
+    public async Task An_identity_can_be_loaded_once_its_file_is_no_longer_locked()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"communicate-{Guid.NewGuid()}");
+        try
+        {
+            var identity = DeviceIdentity.LoadOrCreate(path).PublicIdentity;
+            Task<DeviceIdentity> loading;
+            using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                loading = Task.Run(() => DeviceIdentity.LoadOrCreate(path));
+                await Task.Delay(200);
+                Assert.False(loading.IsCompleted, "The file was read while it was locked, or loading failed.");
+            }
+            Assert.Equal(identity, (await loading).PublicIdentity);
+
+            using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                await Assert.ThrowsAsync<IOException>(() => Task.Run(() => DeviceIdentity.LoadOrCreate(path)));
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public async Task An_identity_is_created_once_and_only_the_user_can_read_it()
     {
         var folder = Path.Combine(Path.GetTempPath(), $"communicate-{Guid.NewGuid()}");

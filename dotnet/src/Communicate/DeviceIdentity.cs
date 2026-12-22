@@ -57,7 +57,7 @@ public sealed class DeviceIdentity
         ArgumentException.ThrowIfNullOrEmpty(path);
         if (File.Exists(path))
         {
-            return FromSecretRepresentation(File.ReadAllBytes(path));
+            return Load(path);
         }
         var identity = new DeviceIdentity();
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
@@ -100,11 +100,31 @@ public sealed class DeviceIdentity
         catch (IOException) when (File.Exists(path))
         {
             // Another part of the app has just created it.
-            return FromSecretRepresentation(File.ReadAllBytes(path));
+            return Load(path);
         }
         finally
         {
             File.Delete(unfinished);
+        }
+    }
+
+    /// <summary>Reads the identity in a file, and waits up to a second if the file is locked.</summary>
+    /// <remarks>
+    /// Windows can lock the file for a moment while another part of the app creates it, or while a
+    /// virus scanner reads it.
+    /// </remarks>
+    private static DeviceIdentity Load(string path)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return FromSecretRepresentation(File.ReadAllBytes(path));
+            }
+            catch (IOException exception) when (attempt < 100 && exception is not (FileNotFoundException or DirectoryNotFoundException))
+            {
+                Thread.Sleep(10);
+            }
         }
     }
 
