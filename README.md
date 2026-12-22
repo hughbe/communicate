@@ -92,13 +92,29 @@ articles are also readable on GitHub:
 
 ## Demo
 
-`CommunicateDemo` is a Mac app that finds other devices, connects to them, and sends text and
-files by drag and drop. It asks for a pairing code each time it runs, because it doesn't save the
-devices it paired with. Run it on two Macs on the same network, or twice on one Mac:
+`CommunicateDemo` is an app for iPhone, iPad and Mac that finds other devices, connects to them, and
+sends text, photos and files.
+
+On a Mac, run it with:
 
 ```bash
 swift run CommunicateDemo
 ```
+
+You can run it twice on one Mac. It asks for a pairing code each time it runs, because the Mac version
+doesn't save the devices it paired with.
+
+On an iPhone or iPad:
+
+1. Open `swift/Demo/CommunicateDemo.xcodeproj` in Xcode and choose your team under **Signing &
+   Capabilities**.
+2. Run it on the device, and allow it to find devices on your local network when it asks.
+3. Turn on **Visible to Others** on one device. Choose that device in the list on the other one, then
+   type the code that the first device shows.
+
+To connect to a device that isn't in the list, click **+** and enter its address and port. The .NET
+sample needs this on a Mac or Linux, where it can't advertise itself. The
+[.NET guide](dotnet/README.md#sample) explains how to run it.
 
 ## Tests
 
@@ -121,7 +137,7 @@ on both Windows and Linux.
 
 | Folder | Contents |
 | ------ | -------- |
-| `swift` | The Swift package's sources and tests. `Package.swift` is at the root, where Swift Package Manager looks for it |
+| `swift` | The Swift package's sources and tests, and the Xcode project of the iPhone demo. `Package.swift` is at the root, where Swift Package Manager looks for it |
 | `dotnet` | The .NET library, its tests and a command-line sample |
 | `scripts` | The test that runs both libraries against each other, and the script that calculates `testdata` |
 | `testdata` | Values that the encryption tests of both libraries are checked against |

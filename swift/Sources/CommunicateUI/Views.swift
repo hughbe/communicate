@@ -28,6 +28,8 @@ public struct PeerList: View {
                 } label: {
                     Label(peer.name, systemImage: "network")
                 }
+                // Without this, only the name and the icons respond to a tap.
+                .contentShape(.rect)
             }
             .buttonStyle(.plain)
         }

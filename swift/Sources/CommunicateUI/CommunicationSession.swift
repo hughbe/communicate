@@ -41,11 +41,14 @@ public final class CommunicationSession {
     /// The communicator the session uses to host, browse and connect.
     public let communicator: Communicator
 
-    /// The communicators found on the local network while browsing.
+    /// The communicators found on the local network while browsing, apart from this session.
     public private(set) var peers: [Peer] = []
     /// The open connections, both those this device made and those it accepted. If the session
     /// has ``trustedDevices``, a connection appears once its device has paired.
     public private(set) var connections: [Connection] = []
+    /// The connections that this device is making and that haven't paired yet. They move to
+    /// ``connections`` once they have. Always empty without ``trustedDevices``.
+    public private(set) var pendingConnections: [Connection] = []
     /// Every message sent or received, oldest first.
     public private(set) var log: [Entry] = []
     /// The state of the listener while hosting, or `nil` when not hosting.
@@ -66,6 +69,11 @@ public final class CommunicationSession {
     public var isHosting: Bool { hostingTask != nil }
     /// Whether the session is looking for other devices.
     public var isBrowsing: Bool { browsingTask != nil }
+
+    /// The TXT record key and value that tell this session apart from the others on the network.
+    /// Its name doesn't, because Bonjour renames a device when two have the same name.
+    private static let sessionKey = "session"
+    private let sessionID = UUID().uuidString
 
     private var hostingTask: Task<Void, Never>?
     private var browsingTask: Task<Void, Never>?
@@ -98,11 +106,17 @@ public final class CommunicationSession {
     // MARK: Hosting
 
     /// Publishes this device so others can connect to it.
+    ///
+    /// - Parameters:
+    ///   - txtRecord: Details to publish in the Bonjour TXT record. The session adds a random
+    ///     value under the key `session`, so that it can leave itself out of ``peers``.
+    ///   - port: The port to listen on, or `nil` for any free port.
     public func startHosting(txtRecord: [String: String] = [:], port: UInt16? = nil) {
         guard hostingTask == nil else { return }
         hostingState = .setup
         hostingRun += 1
         let run = hostingRun
+        let txtRecord = txtRecord.merging([Self.sessionKey: sessionID]) { $1 }
         hostingTask = Task { [communicator] in
             do {
                 try await communicator.publish(
@@ -145,7 +159,7 @@ public final class CommunicationSession {
             do {
                 for try await peers in communicator.peers() {
                     guard self.browsingRun == run else { return }
-                    self.peers = peers
+                    self.peers = peers.filter { $0.txtRecord[Self.sessionKey] != self.sessionID }
                 }
             } catch {
                 if !Task.isCancelled { self.lastError = error.localizedDescription }
@@ -167,14 +181,29 @@ public final class CommunicationSession {
     /// Connects to a peer and starts receiving its messages.
     @discardableResult
     public func connect(to peer: Peer) -> Connection {
-        let connection = communicator.connect(to: peer)
+        start(communicator.connect(to: peer))
+    }
+
+    /// Connects to a host name or IP address and port, for devices that Bonjour cannot see, and
+    /// starts receiving messages.
+    @discardableResult
+    public func connect(host: String, port: UInt16) -> Connection {
+        start(communicator.connect(host: host, port: port))
+    }
+
+    private func start(_ connection: Connection) -> Connection {
         connectionTasks[connection.id] = Task { await run(connection, isIncoming: false) }
         return connection
     }
 
     /// Says goodbye on the connection. The session keeps receiving until the other side says
-    /// goodbye too, or for ten seconds, and then forgets the connection.
+    /// goodbye too, or for ten seconds, and then forgets the connection. A connection in
+    /// ``pendingConnections`` is cancelled instead.
     public func disconnect(_ connection: Connection) {
+        if pendingConnections.contains(connection) {
+            connectionTasks[connection.id]?.cancel()
+            return
+        }
         Task {
             await connection.close()
             try? await Task.sleep(for: .seconds(10))
@@ -199,7 +228,7 @@ public final class CommunicationSession {
     public func stop() {
         stopHosting()
         stopBrowsing()
-        for connection in connections {
+        for connection in pendingConnections + connections {
             disconnect(connection)
         }
     }
@@ -220,6 +249,7 @@ public final class CommunicationSession {
     private func run(_ connection: Connection, isIncoming: Bool) async {
         defer {
             connections.removeAll { $0 == connection }
+            pendingConnections.removeAll { $0 == connection }
             transfers[connection.id] = nil
             connectionTasks[connection.id] = nil
         }
@@ -229,7 +259,9 @@ public final class CommunicationSession {
                     // The other device tells its user why pairing failed.
                     guard (try? await pairingHost.admit(connection)) != nil else { return }
                 } else {
+                    pendingConnections.append(connection)
                     try await pairingPrompt.pair(connection, using: trustedDevices)
+                    pendingConnections.removeAll { $0 == connection }
                 }
             }
             connections.append(connection)
