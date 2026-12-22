@@ -229,3 +229,11 @@ $RECYCLE.BIN/
 
 # Windows shortcuts
 *.lnk
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Package.resolved
+*.xcuserstate
+xcuserdata/
+.DS_Store
