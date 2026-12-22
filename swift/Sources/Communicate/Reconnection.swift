@@ -38,21 +38,29 @@ public enum ReconnectionError: Error, Sendable, Equatable, LocalizedError {
     case differentDevice
     /// One of the devices no longer trusts the other, so the user has to pair them again.
     case pairingNeeded
+    /// The connection dropped again within seconds each time it was made, as often as the policy
+    /// allows. The other app may be failing.
+    case keepsDropping
 
     public var errorDescription: String? {
         switch self {
         case .notPossible: "This device can’t make the connection again."
         case .differentDevice: "A different device answered."
         case .pairingNeeded: "The devices need to be paired again."
+        case .keepsDropping: "The connection keeps dropping."
         }
     }
 }
 
 extension Connection {
+    /// A connection that lasts for less time than this counts as another failed try.
+    private static let shortestUsefulTime = Duration.seconds(10)
+
     /// Whether an error means that a connection was cut off, for example because a device left the
     /// network, went to sleep or quit the app. Connecting again may work.
     ///
-    /// It returns `false` for a cancelled task and for a device that broke the protocol.
+    /// It returns `false` for a cancelled task and for a device that broke the protocol. The other
+    /// device's app may also have failed: an error in its handler looks the same from here.
     public static func isDrop(_ error: any Error) -> Bool {
         error is NWError || error as? ProtocolError == .endedWithoutGoodbye
     }
@@ -71,6 +79,9 @@ extension Connection {
     /// }
     /// ```
     ///
+    /// If a connection that this method made drops within ten seconds, the next call carries on counting
+    /// the tries and waiting longer, so that calling it in a loop doesn't go on for ever.
+    ///
     /// The user is never asked for a code. If the device that answers has another
     /// ``PublicIdentity``, or no longer trusts this one, it throws a ``ReconnectionError`` at once.
     ///
@@ -86,8 +97,10 @@ extension Connection {
         policy: ReconnectionPolicy = ReconnectionPolicy(),
         onAttempt: (@Sendable (Int) async -> Void)? = nil
     ) async throws -> Connection {
-        guard let redial, let device = peer else { throw ReconnectionError.notPossible }
+        guard let redial, let device else { throw ReconnectionError.notPossible }
         var attempt = 1
+        if let made = reopened.withLock({ $0 }), .now - made.time < Self.shortestUsefulTime { attempt = made.attempt + 1 }
+        guard attempt <= policy.maximumAttempts else { throw ReconnectionError.keepsDropping }
         while true {
             try await Task.sleep(for: policy.delay(beforeAttempt: attempt))
             await onAttempt?(attempt)
@@ -95,6 +108,7 @@ extension Connection {
                 let connection = redial()
                 try await connection.reopen(to: device, using: trustedDevices, within: policy.attemptTimeout)
                 try Task.checkCancellation()
+                connection.reopened.withLock { $0 = (attempt, .now) }
                 return connection
             } catch {
                 try Task.checkCancellation()
@@ -119,7 +133,11 @@ extension Connection {
                 guard try await self.opened().identity == device.identity else { throw ReconnectionError.differentDevice }
                 guard let trustedDevices else { return }
                 guard await trustedDevices.contains(device.identity) else { throw ReconnectionError.pairingNeeded }
-                try await self.pair(using: trustedDevices) { _ in throw ReconnectionError.pairingNeeded }
+                do {
+                    try await self.pairWithoutCode(using: trustedDevices)
+                } catch PairingError.notTrusted {
+                    throw ReconnectionError.pairingNeeded
+                }
             }
             group.addTask {
                 // The network can't reach the device at the moment. Without this, each try would

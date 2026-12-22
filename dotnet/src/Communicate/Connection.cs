@@ -21,14 +21,14 @@ namespace Communicate;
 /// When this side has nothing more to send, call <see cref="CloseAsync(CancellationToken)"/>, keep
 /// receiving until <see cref="ReceiveAsync(IProgress{Transfer}?, CancellationToken)"/> returns
 /// <see langword="null"/>, then call <see cref="FinishAsync(TimeSpan?, CancellationToken)"/>
-/// and dispose the connection. A <see cref="Communicator.PublishAsync"/> handler only needs to
+/// and dispose the connection. A <see cref="Communicator.HostAsync"/> handler only needs to
 /// return: the communicator finishes the connection for you.
 /// </para>
 /// <para>
 /// Several threads can send at once. Only one may receive at a time.
 /// </para>
 /// <code>
-/// await using var connection = await Connection.ConnectAsync("192.168.1.20", 49152);
+/// await using var connection = await communicator.ConnectAsync("192.168.1.20", 49152);
 /// await connection.SendAsync(Message.FromText("Hello"));
 /// await connection.CloseAsync();
 /// await foreach (var message in connection.ReceiveAllAsync())
@@ -59,6 +59,8 @@ public sealed partial class Connection : IAsyncDisposable
     private bool sentGoodbye;
     private bool receivedGoodbye;
     private bool sentEndOfStream;
+    /// <summary>Whether the other side sent a pairing frame when this side expected messages.</summary>
+    private volatile bool receivedUnexpectedPairing;
 
     private Connection(Socket socket, string localName, long maximumMessageSize)
     {
@@ -78,14 +80,13 @@ public sealed partial class Connection : IAsyncDisposable
         RemoteEndPoint = socket.RemoteEndPoint;
     }
 
-    /// <summary>The name the other side sees for this device.</summary>
-    public string LocalName { get; }
+    private string LocalName { get; }
 
     /// <summary>The address of the other side.</summary>
     public EndPoint? RemoteEndPoint { get; }
 
     /// <summary>The device at the other end.</summary>
-    public RemoteDevice Peer { get; private set; } = null!;
+    public RemoteDevice Device { get; private set; } = null!;
 
     /// <summary>Connects to a host name or IP address and port.</summary>
     /// <param name="host">The other device's host name or IP address.</param>
@@ -94,12 +95,12 @@ public sealed partial class Connection : IAsyncDisposable
     /// <param name="identity">The key that proves who this device is. The default is a new one, which the other side can't recognize next time.</param>
     /// <param name="maximumMessageSize">The largest message content this side accepts, in bytes.</param>
     /// <param name="cancellationToken">Cancels connecting.</param>
-    public static async Task<Connection> ConnectAsync(
+    internal static async Task<Connection> ConnectAsync(
         string host,
         int port,
         string? localName = null,
         DeviceIdentity? identity = null,
-        long maximumMessageSize = MessageAssembler.DefaultMaximumContentLength,
+        long maximumMessageSize = Communicator.DefaultMaximumMessageSize,
         CancellationToken cancellationToken = default)
     {
         localName ??= Communicator.DefaultName;
@@ -126,12 +127,12 @@ public sealed partial class Connection : IAsyncDisposable
     /// <param name="identity">The key that proves who this device is. The default is a new one, which the other side can't recognize next time.</param>
     /// <param name="maximumMessageSize">The largest message content this side accepts, in bytes.</param>
     /// <param name="cancellationToken">Cancels connecting.</param>
-    public static async Task<Connection> ConnectAsync(
+    internal static async Task<Connection> ConnectAsync(
         IReadOnlyList<IPAddress> addresses,
         int port,
         string? localName = null,
         DeviceIdentity? identity = null,
-        long maximumMessageSize = MessageAssembler.DefaultMaximumContentLength,
+        long maximumMessageSize = Communicator.DefaultMaximumMessageSize,
         CancellationToken cancellationToken = default)
     {
         localName ??= Communicator.DefaultName;
@@ -214,7 +215,7 @@ public sealed partial class Connection : IAsyncDisposable
         {
             name = null;
         }
-        Peer = new RemoteDevice(name ?? throw new ProtocolException(ProtocolError.MalformedFrame), handshake.RemoteIdentity!);
+        Device = new RemoteDevice(name ?? throw new ProtocolException(ProtocolError.MalformedFrame), handshake.RemoteIdentity!);
         binding = handshake.Binding;
         var (sendingKey, receivingKey) = handshake.Finish();
         sending = new NoiseCipher(sendingKey);
@@ -244,7 +245,7 @@ public sealed partial class Connection : IAsyncDisposable
     /// </summary>
     /// <param name="code">The code that this device shows, or that the user typed on it.</param>
     /// <param name="role">Whether the user typed the code on this device or reads it from here.</param>
-    public CodeExchange CreateCodeExchange(string code, CodeExchangeRole role)
+    internal CodeExchange CreateCodeExchange(string code, CodeExchangeRole role)
     {
         ArgumentNullException.ThrowIfNull(code);
         return new CodeExchange(code, role, binding);
@@ -315,11 +316,14 @@ public sealed partial class Connection : IAsyncDisposable
     /// or until <paramref name="timeout"/> has passed. The default timeout is ten seconds.
     /// </summary>
     /// <remarks>
-    /// When it returns without timing out, the other side has read everything this side sent.
-    /// Messages that arrive while it waits are discarded, so don't call it while another
-    /// thread is receiving.
+    /// Messages that arrive while it waits are discarded, so don't call it while another thread is
+    /// receiving.
     /// </remarks>
-    public async Task FinishAsync(TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+    /// <returns>
+    /// Whether the other side read everything this side sent. It is <see langword="false"/> if the
+    /// time ran out, the connection failed, or the other device pairs and this one didn't.
+    /// </returns>
+    public async Task<bool> FinishAsync(TimeSpan? timeout = null, CancellationToken cancellationToken = default)
     {
         using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutSource.CancelAfter(timeout ?? TimeSpan.FromSeconds(10));
@@ -328,17 +332,29 @@ public sealed partial class Connection : IAsyncDisposable
             // Inside the time limit, because sending the goodbye waits for as long as the other
             // side isn't reading.
             await CloseAsync(timeoutSource.Token).ConfigureAwait(false);
-            while (await ReceiveAsync(cancellationToken: timeoutSource.Token).ConfigureAwait(false) is not null)
+            var saidGoodbye = false;
+            try
             {
+                while (await ReceiveAsync(cancellationToken: timeoutSource.Token).ConfigureAwait(false) is not null)
+                {
+                }
+                saidGoodbye = true;
+            }
+            catch (ProtocolException exception) when (exception.Error != ProtocolError.EndedWithoutGoodbye)
+            {
+                // Closing a socket with unread data resets the connection, which can discard what
+                // this side sent last. So read the rest without making sense of it.
             }
             var discard = new byte[16 * 1024];
             while (await reader.ReadAsync(discard, timeoutSource.Token).ConfigureAwait(false) > 0)
             {
             }
+            return saidGoodbye && !receivedUnexpectedPairing;
         }
         catch (Exception exception) when (exception is OperationCanceledException or IOException or ProtocolException or SocketException or ObjectDisposedException)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            return false;
         }
     }
 
@@ -417,7 +433,7 @@ public sealed partial class Connection : IAsyncDisposable
     // Receiving
 
     /// <summary>Waits for the next complete message.</summary>
-    /// <param name="progress">Told each time more of a message's content arrives.</param>
+    /// <param name="progress">Told each time more of a message's content arrives, and when all of it has.</param>
     /// <param name="cancellationToken">Cancels waiting. The connection cannot be used after a cancelled receive.</param>
     /// <returns>The message, or <see langword="null"/> once the other side has said goodbye.</returns>
     /// <exception cref="ProtocolException">
@@ -430,13 +446,20 @@ public sealed partial class Connection : IAsyncDisposable
         {
             while (await ReadFrameAsync(cancellationToken).ConfigureAwait(false) is var (type, value))
             {
-                if (assembler.Add(type, value.Span, out var transfer) is { } message)
+                if (type == FrameType.Pairing)
+                {
+                    receivedUnexpectedPairing = true;
+                    if (IsPairingRequest(value.Span))
+                    {
+                        await TryRefusePairingAsync(PairingError.NotPaired, cancellationToken).ConfigureAwait(false);
+                    }
+                    throw new ProtocolException(ProtocolError.UnexpectedPairing);
+                }
+                var message = assembler.Add(type, value.Span, out var transfer);
+                progress?.Report(transfer);
+                if (message is not null)
                 {
                     return message;
-                }
-                if (transfer is not null)
-                {
-                    progress?.Report(transfer);
                 }
             }
             return null;
@@ -555,7 +578,7 @@ public sealed partial class Connection : IAsyncDisposable
     /// <code>
     /// await using var connection = await communicator.ConnectAsync(peer);
     /// var device = await connection.PairAsync(trustedDevices, (request, cancellationToken) =>
-    ///     AskUserAsync($"Enter the code shown on {request.Device.DisplayName}", cancellationToken));
+    ///     AskUserAsync($"Enter the code shown on {request.Device.Name}", cancellationToken));
     /// </code>
     /// </remarks>
     /// <param name="trustedDevices">The devices to connect to without a code. A device that pairs is added.</param>
@@ -582,16 +605,31 @@ public sealed partial class Connection : IAsyncDisposable
         }
     }
 
+    /// <summary>Pairs without asking the user for a code, which works only if the devices trust each other.</summary>
+    /// <exception cref="PairingException">The other device doesn't trust this one, or didn't answer properly.</exception>
+    private async Task PairWithoutCodeAsync(TrustedDevices trustedDevices, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await PairAsClientAsync(trustedDevices, code: null, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await FinishAfterFailureAsync(cancellationToken).ConfigureAwait(false);
+            throw;
+        }
+    }
+
     private async Task<TrustedDevice> PairAsClientAsync(
         TrustedDevices trustedDevices,
-        Func<CodeRequest, CancellationToken, Task<string>> code,
+        Func<CodeRequest, CancellationToken, Task<string>>? code,
         CancellationToken cancellationToken)
     {
-        var isTrusted = trustedDevices.Contains(Peer.Identity);
-        await SendPairingAsync(new() { Type = PairingMessage.Request, Trusted = isTrusted }, cancellationToken).ConfigureAwait(false);
+        var isTrusted = trustedDevices.Contains(Device.Identity);
+        await SendPairingAsync(new() { Type = PairingMessage.Request, Trusted = isTrusted, CanEnterCode = code is null ? false : null }, cancellationToken).ConfigureAwait(false);
         var reply = await ReceivePairingAsync(Pairing.ReplyTimeout, cancellationToken).ConfigureAwait(false);
         // A device that this one doesn't trust can't let itself off showing a code.
-        if (reply.Type == PairingMessage.Accepted && isTrusted && trustedDevices.TryRecognize(Peer, out var trusted))
+        if (reply.Type == PairingMessage.Accepted && isTrusted && trustedDevices.TryRecognize(Device, out var trusted))
         {
             return trusted;
         }
@@ -600,7 +638,12 @@ public sealed partial class Connection : IAsyncDisposable
             throw new ProtocolException(ProtocolError.MalformedFrame);
         }
 
-        var request = new CodeRequest(Peer, Math.Min(reply.AttemptsLeft.Value, Pairing.AttemptsPerCode), IsRetry: false);
+        if (code is null)
+        {
+            throw new PairingException(PairingError.NotTrusted);
+        }
+
+        var request = new CodeRequest(Device, Math.Min(reply.AttemptsLeft.Value, Pairing.AttemptsPerCode), IsRetry: false);
         while (true)
         {
             var (exchange, share) = await ExchangeSharesAsync(request, code, cancellationToken).ConfigureAwait(false);
@@ -610,7 +653,7 @@ public sealed partial class Connection : IAsyncDisposable
             if (reply.Type != PairingMessage.WrongCode)
             {
                 return proof.Matches(reply.ValueOf(PairingMessage.Proof))
-                    ? trustedDevices.Trust(Peer)
+                    ? trustedDevices.Trust(Device)
                     : throw new PairingException(PairingError.Unverified);
             }
             // A device that pretends to be the host gets one guess at the code for each code the user
@@ -672,6 +715,31 @@ public sealed partial class Connection : IAsyncDisposable
 
     internal Task SendPairingAsync(PairingMessage message, CancellationToken cancellationToken = default) =>
         SendFrameAsync(FrameType.Pairing, message.Encode(), cancellationToken);
+
+    /// <summary>Tells the other device why this one won't pair, if the connection still works.</summary>
+    internal async Task TryRefusePairingAsync(PairingError reason, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await SendPairingAsync(PairingMessage.Refuse(reason), cancellationToken).ConfigureAwait(false);
+        }
+        // InvalidOperationException means that this side has said goodbye already.
+        catch (Exception exception) when (exception is IOException or SocketException or ObjectDisposedException or InvalidOperationException)
+        {
+        }
+    }
+
+    private static bool IsPairingRequest(ReadOnlySpan<byte> value)
+    {
+        try
+        {
+            return PairingMessage.Decode(value).Type == PairingMessage.Request;
+        }
+        catch (Exception exception) when (exception is PairingException or ProtocolException)
+        {
+            return false;
+        }
+    }
 
     /// <summary>Waits for the next pairing frame.</summary>
     /// <exception cref="PairingException">The other side refused to pair, said goodbye, or sent a message instead.</exception>
@@ -737,5 +805,5 @@ public sealed partial class Connection : IAsyncDisposable
     }
 
     /// <summary>The other side's name.</summary>
-    public override string ToString() => Peer.Name;
+    public override string ToString() => Device.Name;
 }

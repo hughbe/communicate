@@ -32,8 +32,8 @@ public class CancellationTests
                 TaskCreationOptions.LongRunning,
                 TaskScheduler.Default);
 
-            var options = new PublishOptions { Advertise = false, Listening = _ => listening.Set() };
-            var exception = await Record.ExceptionAsync(() => communicator.PublishAsync(EchoAsync, options, stop.Token).WaitAsync(TimeSpan.FromSeconds(20)));
+            var options = new HostOptions { Advertise = false, Listening = _ => listening.Set() };
+            var exception = await Record.ExceptionAsync(() => communicator.HostAsync(EchoAsync, options, stop.Token).WaitAsync(TimeSpan.FromSeconds(20)));
             await cancelling;
             Assert.True(exception is OperationCanceledException, $"Round {round}: {exception?.ToString() ?? "no exception"}");
         }

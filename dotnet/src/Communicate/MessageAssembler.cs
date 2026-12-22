@@ -19,30 +19,22 @@ public sealed record Transfer(uint Id, string ContentType, string? Name, long Re
 /// Reassembles messages from header and chunk frames.
 /// </summary>
 /// <remarks>
-/// <see cref="Connection"/> uses one per connection. It is a separate type so it can be tested
-/// without a network. It is not thread-safe.
+/// <see cref="Connection"/> uses one per connection. It is not thread-safe.
 /// </remarks>
-public sealed class MessageAssembler
+internal sealed class MessageAssembler
 {
     private readonly Dictionary<uint, Pending> pending = [];
 
-    /// <summary>
-    /// The default for <see cref="MaximumContentLength"/>. It is also the maximum, because a
-    /// message's content is held in one array.
-    /// </summary>
-    public const long DefaultMaximumContentLength = 0x7FFFFFC7; // Array.MaxLength
-
     /// <summary>The largest message content this side accepts, in bytes.</summary>
-    public long MaximumContentLength { get; init; } = DefaultMaximumContentLength;
+    public long MaximumContentLength { get; init; } = Communicator.DefaultMaximumMessageSize;
 
     /// <summary>
-    /// Adds a header or chunk frame. Returns the finished message when the frame completes one,
-    /// and otherwise returns <see langword="null"/> and sets <paramref name="progress"/>.
+    /// Adds a header or chunk frame. Returns the finished message when the frame completes one, and
+    /// otherwise returns <see langword="null"/>. Sets <paramref name="progress"/> either way.
     /// </summary>
     /// <exception cref="ProtocolException">The frame breaks the protocol.</exception>
-    public Message? Add(FrameType type, ReadOnlySpan<byte> value, out Transfer? progress)
+    public Message? Add(FrameType type, ReadOnlySpan<byte> value, out Transfer progress)
     {
-        progress = null;
         switch (type)
         {
             case FrameType.Header:
@@ -98,16 +90,15 @@ public sealed class MessageAssembler
         }
     }
 
-    private Message? CompleteIfDone(uint id, out Transfer? progress)
+    private Message? CompleteIfDone(uint id, out Transfer progress)
     {
         var entry = pending[id];
+        progress = new Transfer(id, entry.Header.ContentType, entry.Header.Name, entry.Count, entry.Header.Length);
         if (entry.Count < entry.Header.Length)
         {
-            progress = new Transfer(id, entry.Header.ContentType, entry.Header.Name, entry.Count, entry.Header.Length);
             return null;
         }
         pending.Remove(id);
-        progress = null;
         var metadata = entry.Header.Metadata is { } values ? new Dictionary<string, string>(values) : null;
         return new Message(entry.Header.ContentType, entry.Content(), entry.Header.Name, metadata);
     }

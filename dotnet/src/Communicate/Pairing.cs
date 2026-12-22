@@ -20,7 +20,7 @@ public static class Pairing
     internal static readonly TimeSpan ClosingTimeout = TimeSpan.FromSeconds(2);
 
     /// <summary>The digits in what the user typed, as the digits 0 to 9. Leaves out spaces and dashes.</summary>
-    public static string Digits(string typed)
+    internal static string Digits(string typed)
     {
         ArgumentNullException.ThrowIfNull(typed);
         return string.Concat(typed.Select(CharUnicodeInfo.GetDecimalDigitValue).Where(digit => digit >= 0));
@@ -42,8 +42,10 @@ public enum PairingError
     Unverified,
     /// <summary>The other device closed the connection before pairing finished.</summary>
     Stopped,
-    /// <summary>The other device sent a message before it had paired.</summary>
+    /// <summary>The other device's app doesn't pair. It must use <see cref="PairingHost"/> or <see cref="Connection.PairAsync"/> too.</summary>
     NotPaired,
+    /// <summary>The device that was connected to no longer trusts the other one, whose user wasn't there to type a code.</summary>
+    NotTrusted,
 }
 
 /// <summary>Two devices didn't pair. The connection can't be used.</summary>
@@ -64,7 +66,8 @@ public sealed class PairingException : Exception
         PairingError.TooManyWrongCodes => "The code was wrong too many times. Connect again to get a new code.",
         PairingError.Unverified => "The other device couldn't prove that it showed the code, so it may not be the device you expected.",
         PairingError.Stopped => "The other device stopped pairing.",
-        PairingError.NotPaired => "The other device sent a message before pairing.",
+        PairingError.NotPaired => "The other device's app doesn't pair with this one.",
+        PairingError.NotTrusted => "The devices no longer trust each other, so they have to be paired again.",
         _ => error.ToString(),
     };
 }
@@ -90,6 +93,10 @@ internal sealed record PairingMessage
     [JsonPropertyName("attemptsLeft")]
     public int? AttemptsLeft { get; init; }
 
+    /// <summary>False if nobody can type a code on the client now. It is left out otherwise.</summary>
+    [JsonPropertyName("canEnterCode")]
+    public bool? CanEnterCode { get; init; }
+
     [JsonPropertyName("reason")]
     public string? Reason { get; init; }
 
@@ -109,6 +116,8 @@ internal sealed record PairingMessage
         {
             PairingError.Declined => "declined",
             PairingError.Expired => "expired",
+            PairingError.NotTrusted => "notTrusted",
+            PairingError.NotPaired => "notPaired",
             _ => "unavailable",
         },
     };
@@ -134,6 +143,8 @@ internal sealed record PairingMessage
             {
                 "declined" => PairingError.Declined,
                 "expired" => PairingError.Expired,
+                "notTrusted" => PairingError.NotTrusted,
+                "notPaired" => PairingError.NotPaired,
                 // A later version may add reasons.
                 _ => PairingError.Unavailable,
             }),

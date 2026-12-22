@@ -42,6 +42,11 @@ public enum ReconnectionError
     DifferentDevice,
     /// <summary>One of the devices no longer trusts the other, so the user has to pair them again.</summary>
     PairingNeeded,
+    /// <summary>
+    /// The connection dropped again within seconds each time it was made, as often as the policy
+    /// allows. The other app may be failing.
+    /// </summary>
+    KeepsDropping,
 }
 
 /// <summary>A device couldn't be connected to again, and trying more often won't help.</summary>
@@ -54,6 +59,7 @@ public sealed class ReconnectionException : Exception
             ReconnectionError.NotPossible => "This device can't make the connection again.",
             ReconnectionError.DifferentDevice => "A different device answered.",
             ReconnectionError.PairingNeeded => "The devices need to be paired again.",
+            ReconnectionError.KeepsDropping => "The connection keeps dropping.",
             _ => error.ToString(),
         })
     {
@@ -69,13 +75,20 @@ public sealed partial class Connection
     /// <summary>Makes a new connection to the same place, or null if the other device made this one.</summary>
     private Func<CancellationToken, Task<Connection>>? redial;
 
+    /// <summary>If this connection replaced one that dropped, the number of the try that made it and when it did.</summary>
+    private (int Attempt, long Time)? reopened;
+
+    /// <summary>A connection that lasts for less time than this counts as another failed try.</summary>
+    private const long ShortestUsefulConnection = 10_000;
+
     /// <summary>
     /// Whether an exception means that a connection was cut off, for example because a device left
     /// the network, went to sleep or quit the app. Connecting again may work.
     /// </summary>
     /// <remarks>
     /// It returns <see langword="false"/> for a cancelled operation and for a device that broke the
-    /// protocol.
+    /// protocol. The other device's app may also have failed: an exception in its handler looks the
+    /// same from here. Pass it only exceptions that came from a connection.
     /// </remarks>
     public static bool IsDrop(Exception exception) => exception
         is SocketException
@@ -89,6 +102,10 @@ public sealed partial class Connection
     /// <paramref name="policy"/> runs out. The new connection is ready for messages. A message that
     /// was on its way when the old connection dropped may not have arrived, and it isn't sent again.
     /// Dispose the old connection yourself.
+    /// </para>
+    /// <para>
+    /// If a connection that this method made drops within ten seconds, the next call carries on
+    /// counting the tries and waiting longer, so that calling it in a loop doesn't go on for ever.
     /// </para>
     /// <para>
     /// The user is never asked for a code. If the device that answers has another
@@ -115,13 +132,20 @@ public sealed partial class Connection
             throw new ReconnectionException(ReconnectionError.NotPossible);
         }
         policy ??= new ReconnectionPolicy();
-        for (var attempt = 1; ; attempt++)
+        var first = reopened is { } made && Environment.TickCount64 - made.Time < ShortestUsefulConnection ? made.Attempt + 1 : 1;
+        if (first > policy.MaximumAttempts)
+        {
+            throw new ReconnectionException(ReconnectionError.KeepsDropping);
+        }
+        for (var attempt = first; ; attempt++)
         {
             await Task.Delay(policy.DelayBeforeAttempt(attempt), cancellationToken).ConfigureAwait(false);
             onAttempt?.Invoke(attempt);
             try
             {
-                return await ReopenAsync(redial, trustedDevices, policy.AttemptTimeout, cancellationToken).ConfigureAwait(false);
+                var connection = await ReopenAsync(redial, trustedDevices, policy.AttemptTimeout, cancellationToken).ConfigureAwait(false);
+                connection.reopened = (attempt, Environment.TickCount64);
+                return connection;
             }
             catch (Exception exception) when (attempt < policy.MaximumAttempts && !cancellationToken.IsCancellationRequested && IsWorthRetrying(exception))
             {
@@ -144,20 +168,17 @@ public sealed partial class Connection
         try
         {
             connection = await redial(limit.Token).ConfigureAwait(false);
-            if (!connection.Peer.Identity.Equals(Peer.Identity))
+            if (!connection.Device.Identity.Equals(Device.Identity))
             {
                 throw new ReconnectionException(ReconnectionError.DifferentDevice);
             }
             if (trustedDevices is not null)
             {
-                if (!trustedDevices.Contains(Peer.Identity))
+                if (!trustedDevices.Contains(Device.Identity))
                 {
                     throw new ReconnectionException(ReconnectionError.PairingNeeded);
                 }
-                await connection.PairAsync(
-                    trustedDevices,
-                    (_, _) => throw new ReconnectionException(ReconnectionError.PairingNeeded),
-                    limit.Token).ConfigureAwait(false);
+                await connection.PairWithoutCodeAsync(trustedDevices, limit.Token).ConfigureAwait(false);
             }
             cancellationToken.ThrowIfCancellationRequested();
             return connection;
@@ -171,6 +192,10 @@ public sealed partial class Connection
             if (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
             {
                 throw new ProtocolException(ProtocolError.HandshakeTimedOut);
+            }
+            if (exception is PairingException { Error: PairingError.NotTrusted })
+            {
+                throw new ReconnectionException(ReconnectionError.PairingNeeded);
             }
             throw;
         }

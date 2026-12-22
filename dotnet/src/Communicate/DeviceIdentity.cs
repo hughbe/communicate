@@ -12,9 +12,9 @@ namespace Communicate;
 /// checking who it belongs to. Pairing with a <see cref="PairingHost"/> does both.
 /// </para>
 /// <para>
-/// Use the same identity each time the app runs. Save <see cref="SecretRepresentation"/> the
-/// first time, protected with <c>ProtectedData</c> or the Windows credential store, and pass it
-/// to <see cref="FromSecretRepresentation"/> after that.
+/// Use the same identity each time the app runs. <see cref="LoadOrCreate"/> creates one the first
+/// time and keeps it in a file. An identity made with the constructor lasts only as long as you
+/// keep it.
 /// </para>
 /// </remarks>
 public sealed class DeviceIdentity
@@ -42,6 +42,70 @@ public sealed class DeviceIdentity
             throw new CryptographicException("The identity has the wrong length.");
         }
         return new DeviceIdentity(secretRepresentation.ToArray());
+    }
+
+    /// <summary>The identity saved in the file at <paramref name="path"/>. The first call creates it.</summary>
+    /// <remarks>
+    /// The file isn't encrypted. Keep it in a folder that only the user can read, such as their app
+    /// data folder. On systems other than Windows, only the user can read the file itself. To protect
+    /// it in another way, save <see cref="SecretRepresentation"/> yourself.
+    /// </remarks>
+    /// <exception cref="CryptographicException">The file doesn't hold an identity.</exception>
+    /// <exception cref="IOException">The file couldn't be read or written.</exception>
+    public static DeviceIdentity LoadOrCreate(string path)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(path);
+        if (File.Exists(path))
+        {
+            return FromSecretRepresentation(File.ReadAllBytes(path));
+        }
+        var identity = new DeviceIdentity();
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+        // Writing to another file first means that a crash can't leave half an identity.
+        var unfinished = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+            if (!OperatingSystem.IsWindows())
+            {
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            }
+            using (var file = new FileStream(unfinished, options))
+            {
+                file.Write(identity.secret);
+            }
+            if (OperatingSystem.IsWindows())
+            {
+                File.Move(unfinished, path);
+            }
+            else
+            {
+                try
+                {
+                    // Moving would replace a file that was created since the check. This fails instead.
+                    File.CreateHardLink(path, unfinished);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    if (File.Exists(path))
+                    {
+                        throw;
+                    }
+                    // Some disks don't have hard links.
+                    File.Move(unfinished, path);
+                }
+            }
+            return identity;
+        }
+        catch (IOException) when (File.Exists(path))
+        {
+            // Another part of the app has just created it.
+            return FromSecretRepresentation(File.ReadAllBytes(path));
+        }
+        finally
+        {
+            File.Delete(unfinished);
+        }
     }
 
     /// <summary>
@@ -101,35 +165,49 @@ public sealed class PublicIdentity : IEquatable<PublicIdentity>
 }
 
 /// <summary>The device at the other end of a connection.</summary>
-/// <param name="Name">The name the device gave. Any device can claim any name.</param>
-/// <param name="Identity">The public key that the device proved to have.</param>
-public sealed record RemoteDevice(string Name, PublicIdentity Identity)
+public sealed record RemoteDevice
 {
-    /// <summary>
-    /// The name on one line and cut to 64 characters. A device can send any text as its name, so show
-    /// this and not <see cref="Name"/>.
-    /// </summary>
-    public string DisplayName
+    /// <summary>Describes a device.</summary>
+    /// <param name="name">The name the device gave, which is made safe to show.</param>
+    /// <param name="identity">The public key that the device proved to have.</param>
+    public RemoteDevice(string name, PublicIdentity identity)
     {
-        get
+        ArgumentNullException.ThrowIfNull(name);
+        Name = DeviceName.MakeSafe(name);
+        Identity = identity;
+    }
+
+    /// <summary>
+    /// The name the device gave, on one line and cut to 64 characters, so that it is safe to show.
+    /// Any device can claim any name.
+    /// </summary>
+    public string Name { get; }
+
+    /// <summary>The public key that the device proved to have.</summary>
+    public PublicIdentity Identity { get; }
+}
+
+internal static class DeviceName
+{
+    /// <summary>Puts a name that another device sent on one line and cuts it to 64 characters.</summary>
+    public static string MakeSafe(string name)
+    {
+        var visible = new StringBuilder();
+        foreach (var rune in name.EnumerateRunes())
         {
-            var visible = new StringBuilder();
-            foreach (var rune in Name.EnumerateRunes())
+            // Characters that reverse the direction of text can disguise a name. The joiner that
+            // some emoji need is in the same category.
+            var isHidden = Rune.GetUnicodeCategory(rune) switch
             {
-                // Characters that reverse the direction of text can disguise a name. The joiner that
-                // some emoji need is in the same category.
-                var isHidden = Rune.GetUnicodeCategory(rune) switch
-                {
-                    UnicodeCategory.Control or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator => true,
-                    UnicodeCategory.Format => rune.Value != 0x200D,
-                    _ => false,
-                };
-                visible.Append(isHidden ? " " : rune.ToString());
-            }
-            var line = string.Join(' ', visible.ToString().Split(' ', StringSplitOptions.RemoveEmptyEntries));
-            var characters = new StringInfo(line);
-            var shown = characters.LengthInTextElements > 64 ? characters.SubstringByTextElements(0, 64) : line;
-            return shown.TrimEnd() is { Length: > 0 } name ? name : "Unnamed device";
+                UnicodeCategory.Control or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator => true,
+                UnicodeCategory.Format => rune.Value != 0x200D,
+                _ => false,
+            };
+            visible.Append(isHidden ? " " : rune.ToString());
         }
+        var line = string.Join(' ', visible.ToString().Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        var characters = new StringInfo(line);
+        var shown = characters.LengthInTextElements > 64 ? characters.SubstringByTextElements(0, 64) : line;
+        return shown.TrimEnd() is { Length: > 0 } safe ? safe : "Unnamed device";
     }
 }

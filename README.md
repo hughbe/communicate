@@ -10,7 +10,7 @@ import Communicate
 let communicator = Communicator(serviceType: "chat")
 
 // Accept connections and print what arrives.
-try await communicator.publish { connection in
+try await communicator.host { connection in
     for try await message in connection.messages {
         print("\(connection): \(message.text ?? message.description)")
     }
@@ -19,7 +19,7 @@ try await communicator.publish { connection in
 
 ```swift
 // Find a device and send it a message.
-for try await peers in communicator.peers() {
+for try await peers in communicator.browse() {
     guard let peer = peers.first else { continue }
     let connection = communicator.connect(to: peer)
     try await connection.send(.text("Hello"))
@@ -86,40 +86,28 @@ The Swift package has DocC documentation. In Xcode, choose Product > Build Docum
 articles are also readable on GitHub:
 
 - [Getting started](swift/Sources/Communicate/Communicate.docc/GettingStarted.md) covers setup,
-  publishing, browsing, sending, receiving, pairing, reconnecting and the SwiftUI views.
+  hosting, browsing, sending, receiving, pairing, reconnecting and the SwiftUI views.
 - [Protocol](swift/Sources/Communicate/Communicate.docc/Protocol.md) is the specification of the
   bytes on the wire, with diagrams and a worked example. Read it if you want to write a
   Communicate implementation for another platform.
 
 ## Demo
 
-`CommunicateDemo` is an app for iPhone, iPad and Mac that finds other devices, connects to them, and
+Communicate Demo is an app for iPhone, iPad and Mac that finds other devices, connects to them, and
 sends text, photos, videos, sound recordings and files.
 
-On a Mac, run it with:
-
-```bash
-swift run CommunicateDemo
-```
-
-The camera and microphone don't work that way, because macOS only lets an app use them if it says why.
-To use them, open `swift/Demo/CommunicateDemo.xcodeproj` in Xcode and run it with **My Mac** as the
-destination.
-
-You can run the demo twice on one Mac. It asks for a pairing code each time it runs, because the Mac version
-doesn't save the devices it paired with.
-
-On an iPhone or iPad:
-
-1. Open `swift/Demo/CommunicateDemo.xcodeproj` in Xcode and choose your team under **Signing &
-   Capabilities**.
-2. Run it on the device, and allow it to find devices on your local network when it asks.
-3. Turn on **Visible to Others** on one device. Choose that device in the list on the other one, then
+1. Open `swift/Demo/CommunicateDemo.xcodeproj` in Xcode.
+2. Choose your iPhone, your iPad or **My Mac** as the destination. For an iPhone or iPad, also choose
+   your team under **Signing & Capabilities**.
+3. Run the app, and allow it to find devices on your local network when it asks.
+4. Turn on **Visible to Others** on one device. Choose that device in the list on the other one, then
    type the code that the first device shows.
 
 The conversation shows when devices connect and disconnect. If the connection drops, the device that
-made it tries to connect again for a few minutes. That doesn't work if you quit the Mac version and
-start it again, because it then has a new identity.
+made it tries to connect again for a few minutes.
+
+The Mac version has a new identity each time it runs, so that two copies on one Mac can pair with each
+other. It therefore needs a new pairing code after you quit it and start it again.
 
 To connect to a device that isn't in the list, click **+** and enter its address and port. The .NET
 sample needs this on a Mac or Linux, where it can't advertise itself. The
@@ -146,7 +134,7 @@ on both Windows and Linux.
 
 | Folder | Contents |
 | ------ | -------- |
-| `swift` | The Swift package's sources and tests, and the Xcode project of the iPhone demo. `Package.swift` is at the root, where Swift Package Manager looks for it |
+| `swift` | The Swift package's sources and tests, and the demo app. `Package.swift` is at the root, where Swift Package Manager looks for it |
 | `dotnet` | The .NET library, its tests and a command-line sample |
 | `scripts` | The test that runs both libraries against each other, and the script that calculates `testdata` |
 | `testdata` | Values that the encryption tests of both libraries are checked against |

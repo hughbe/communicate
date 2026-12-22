@@ -35,11 +35,14 @@ public class LoopbackTests
         Assert.Equal(sent.Select(message => message.Content.ToArray()), received.Select(message => message.Content.ToArray()));
         Assert.Equal(sent.Select(message => message.Name), received.Select(message => message.Name));
         Assert.All(received, message => Assert.Equal("true", message.Metadata["echo"]));
-        Assert.True(progress.Count >= 3);
-        Assert.Equal("Echo", connection.Peer.Name);
+        // Each message's progress starts at 0 and ends at 1.
+        Assert.Equal(sent.Length, progress.Count(fraction => fraction == 1));
+        Assert.True(progress.Count > 2 * sent.Length);
+        Assert.Equal("Echo", connection.Device.Name);
 
         await connection.CloseAsync();
         Assert.Null(await connection.ReceiveAsync());
+        Assert.True(await connection.FinishAsync());
         await stop.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => server);
     }
@@ -115,9 +118,12 @@ public class LoopbackTests
     }
 
     [Fact]
-    public async Task A_handler_that_throws_ends_only_its_own_connection()
+    public async Task A_handler_that_throws_ends_only_its_own_connection_and_the_app_is_told()
     {
-        var (port, stop, _) = await StartServerAsync(async (connection, cancellationToken) =>
+        var failures = new BlockingCollection<(RemoteDevice? Device, Exception Exception)>();
+        using var stop = new CancellationTokenSource();
+        var ready = new TaskCompletionSource<int>();
+        var hosting = new Communicator("test", "Server").HostAsync(async (connection, cancellationToken) =>
         {
             var message = await connection.ReceiveAsync(cancellationToken: cancellationToken);
             if (message?.Text == "fail")
@@ -125,18 +131,35 @@ public class LoopbackTests
                 throw new InvalidOperationException("Handler failed.");
             }
             await connection.SendAsync(message!, cancellationToken);
-        });
+        }, new HostOptions { Advertise = false, Listening = ready.SetResult, ConnectionFailed = (device, exception) => failures.Add((device, exception)) }, stop.Token);
+        var port = await ready.Task;
 
-        await using (var failing = await Connection.ConnectAsync("127.0.0.1", port))
+        await using (var failing = await Connection.ConnectAsync("127.0.0.1", port, "Phone"))
         {
             await failing.SendAsync(Message.FromText("fail"));
-            await Assert.ThrowsAnyAsync<Exception>(() => failing.ReceiveAsync());
+            Assert.False(await failing.FinishAsync());
+        }
+        Assert.True(failures.TryTake(out var failure, TimeSpan.FromSeconds(10)));
+        Assert.Equal(("Phone", "Handler failed."), (failure.Device?.Name, failure.Exception.Message));
+
+        // Something that isn't a communicator.
+        using (var stranger = new System.Net.Sockets.TcpClient("127.0.0.1", port))
+        {
+            await stranger.GetStream().WriteAsync("GET / HTTP/1.1\r\n\r\n"u8.ToArray());
+            Assert.True(failures.TryTake(out failure, TimeSpan.FromSeconds(10)));
+            Assert.Null(failure.Device);
         }
 
         await using var working = await Connection.ConnectAsync("127.0.0.1", port);
         await working.SendAsync(Message.FromText("ok"));
         Assert.Equal("ok", (await working.ReceiveAsync())?.Text);
+        Assert.True(await working.FinishAsync());
+
+        // Stopping isn't a failure.
+        await using var waiting = await Connection.ConnectAsync("127.0.0.1", port);
         await stop.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => hosting);
+        Assert.Empty(failures);
     }
 
     [Fact]

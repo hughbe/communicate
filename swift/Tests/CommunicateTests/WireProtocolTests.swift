@@ -54,25 +54,21 @@ struct WireProtocolTests {
         var messages: [Message] = []
         var progress: [Double] = []
         for frame in [bigFrames[0], bigFrames[1], smallFrames[0], smallFrames[1], bigFrames[2]] {
-            switch try assembler.add(type: frame.type, value: frame.value) {
-            case .progress(let transfer): progress.append(transfer.fractionCompleted)
-            case .message(let message): messages.append(message)
-            }
+            let (message, transfer) = try assembler.add(type: frame.type, value: frame.value)
+            progress.append(transfer.fractionCompleted)
+            if let message { messages.append(message) }
         }
         #expect(messages == [small, big])
-        #expect(progress.count == 3)
-        #expect(progress.first == 0)
+        #expect(progress == [0, Double(WireProtocol.chunkSize) / Double(big.content.count), 0, 1, 1])
     }
 
     @Test("An empty message arrives as soon as its header does")
     func emptyMessage() throws {
         var assembler = MessageAssembler()
         let header = try WireProtocol.headerFrame(for: .text(""), id: 1)
-        guard case .message(let message) = try assembler.add(type: .header, value: header) else {
-            Issue.record("Expected a message")
-            return
-        }
-        #expect(message.text == "")
+        let (message, transfer) = try assembler.add(type: .header, value: header)
+        #expect(message?.text == "")
+        #expect(transfer.fractionCompleted == 1)
     }
 
     @Test("The assembler rejects broken streams")
@@ -133,6 +129,24 @@ struct MessageTests {
         #expect(message.contentType == .plainText)
         #expect(message.name == url.lastPathComponent)
         #expect(message.text == "contents")
+    }
+
+    @Test("File names can't lead out of a folder", arguments: [
+        ("Holiday photo.jpg", "Holiday photo.jpg"),
+        ("../../evil.txt", "evil.txt"),
+        ("C:\\Windows\\evil.dll", "evil.dll"),
+        ("folder/\u{308}evil.txt", "\u{308}evil.txt"),
+        ("what?\r\n<1>.txt", "what----1-.txt"),
+        ("file.txt:stream", "file.txt-stream"),
+        ("CON.txt", "_CON.txt"),
+        ("Console.txt", "Console.txt"),
+        (" name. . ", "name"),
+        ("..", nil),
+        ("folder/", nil),
+        (nil, nil),
+    ] as [(String?, String?)])
+    func fileName(name: String?, fileName: String?) {
+        #expect(Message.data(Data(), name: name).fileName == fileName)
     }
 
     @Test("Transferable values convert in both directions")

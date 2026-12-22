@@ -116,7 +116,7 @@ public sealed class TrustedDevices
                 var index = devices.FindIndex(other => other.Identity.Equals(device.Identity));
                 if (index >= 0)
                 {
-                    found = devices[index] = devices[index] with { Name = device.DisplayName, LastConnectedAt = DateTimeOffset.UtcNow };
+                    found = devices[index] = devices[index] with { Name = device.Name, LastConnectedAt = DateTimeOffset.UtcNow };
                 }
             });
         }
@@ -127,7 +127,7 @@ public sealed class TrustedDevices
     /// <summary>Trusts a device whose code was right.</summary>
     internal TrustedDevice Trust(RemoteDevice device)
     {
-        var trusted = new TrustedDevice(device.Identity, device.DisplayName, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+        var trusted = new TrustedDevice(device.Identity, device.Name, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
         Add(trusted);
         return trusted;
     }

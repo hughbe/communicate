@@ -10,7 +10,8 @@ The bytes that Communicate devices exchange, in version 1 of the protocol.
 
 The Swift package and the .NET library in the repository's `dotnet` folder both implement
 this protocol, and any other implementation that follows it can talk to them.
-``WireProtocol`` is the Swift implementation.
+The Swift
+implementation is in `WireProtocol.swift`.
 
 The protocol isn't compatible with the 2015 Objective-C and C# libraries, which used formats without
 a version number.
@@ -194,18 +195,19 @@ called the *client*. Each side then saves the other's identity. After that eithe
 connect to the other without a code.
 
 An app either pairs on every connection, before it sends any messages, or not at all. Both devices
-must run apps that make the same choice. The value of a pairing frame is a JSON object of at most
+must run apps that make the same choice. If they don't, the side that notices sends `refused` with the
+reason `notPaired`, so that both apps can report the mistake. The value of a pairing frame is a JSON object of at most
 4096 bytes. Its `type` says which other keys it has:
 
 | Type         | From   | Other keys                | Meaning |
 |--------------|--------|---------------------------|---------|
-| `request`    | Client | `trusted`: boolean        | Asks to pair. `trusted` says whether the client has saved the host's identity. |
+| `request`    | Client | `trusted`: boolean, `canEnterCode`: boolean (optional) | Asks to pair. `trusted` says whether the client has saved the host's identity. `canEnterCode` is `false` if nobody can type a code now, and is left out otherwise. |
 | `accepted`   | Host   |                           | Each side trusts the other already. Pairing is finished. |
 | `codeNeeded` | Host   | `attemptsLeft`: integer   | The host is showing a code. |
 | `share`      | Both   | `value`: base64 string    | One side's share, 32 bytes (see Checking a code below). |
 | `proof`      | Both   | `value`: base64 string    | One side's proof, 32 bytes. The host's proof finishes pairing. |
 | `wrongCode`  | Host   | `attemptsLeft`: integer   | The client's proof was wrong. |
-| `refused`    | Host   | `reason`: string          | The host won't pair. |
+| `refused`    | Both   | `reason`: string          | The sender won't pair. |
 
 When both sides trust each other, pairing takes two frames:
 
@@ -230,12 +232,21 @@ host    {"type":"proof","value":"…"}
 ```
 
 The host can send `refused` at any time after the request. The `reason` is `declined` if the user
-turned the request down, `expired` if the code was shown for too long, and `unavailable` if the
-host isn't accepting new devices. A client treats a reason that it doesn't know as `unavailable`.
+turned the request down, `expired` if the code was shown for too long, `unavailable` if the host isn't
+accepting new devices, `notTrusted` if a code is needed but `canEnterCode` is `false`, and `notPaired` if
+a message arrived before pairing had finished. A client treats a reason that it doesn't know as
+`unavailable`.
+
+A client that connects again after a drop sets `canEnterCode` to `false`, because it does so without
+asking the user. The host must then not show a code.
+
+A side whose app doesn't pair answers a `request` with `refused` and the reason `notPaired`. That is the
+only pairing frame it sends.
 
 A host must:
 
 - send `accepted` only if `trusted` is `true` and it has saved the client's identity,
+- refuse, without showing a code, if it can't send `accepted` and `canEnterCode` is `false`,
 - make a new random code for each connection,
 - count an attempt when the client's share arrives, and not when its proof does,
 - close the connection after the third wrong code,
@@ -326,9 +337,9 @@ A receiver must close the connection if:
 - a frame is larger than the receiver accepts. Both implementations accept hello and
   handshake values of up to 65535 bytes, pairing values of up to 4096 bytes, header values of up to
   1 MiB and chunk values of up to 16 MiB plus the 4-byte message ID, or
-- a header asks for more content than the receiver is willing to accept. The Swift
-  implementation accepts up to 4 GiB by default, and the .NET implementation accepts just
-  under 2 GiB, the largest array .NET can allocate.
+- a header asks for more content than the receiver is willing to accept. Both
+  implementations accept up to 256 MiB unless the app sets another limit. The .NET implementation
+  can't accept more than just under 2 GiB, the largest array .NET can allocate.
 
 ### Closing
 
@@ -393,8 +404,7 @@ connection writes them.
 
 Two devices that meet for the first time can't tell whether an attacker's device is between them.
 Pairing rules that out with a code exchange, which checks that both sides know the same code without
-revealing it. An app that needs to check a code in another way can use ``CodeExchange`` directly
-and send the four values in messages of its own. They go in this order:
+revealing it. The four values go in this order:
 
 1. The side where the code was typed sends its share.
 2. The side that shows the code sends its share.

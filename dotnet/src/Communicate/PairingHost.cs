@@ -26,13 +26,13 @@ public sealed class PairingRequest
 /// <remarks>
 /// <para>
 /// Make one for the whole app and call <see cref="AdmitAsync"/> first in the handler that you pass to
-/// <see cref="Communicator.PublishAsync"/>. It returns once the device at the other end is one that
+/// <see cref="Communicator.HostAsync"/>. It returns once the device at the other end is one that
 /// the user has paired. The other device calls <see cref="Connection.PairAsync"/>.
 /// </para>
 /// <code>
 /// var pairing = new PairingHost(new TrustedDevices(path));
 /// pairing.RequestsChanged += (_, _) => ShowCodes(pairing.Requests);
-/// await communicator.PublishAsync(async (connection, cancellationToken) =>
+/// await communicator.HostAsync(async (connection, cancellationToken) =>
 /// {
 ///     var device = await pairing.AdmitAsync(connection, cancellationToken);
 ///     await foreach (var message in connection.ReceiveAllAsync(cancellationToken))
@@ -61,13 +61,13 @@ public sealed class PairingHost(TrustedDevices trustedDevices)
     /// <see cref="WrongCodePeriod"/>. After that no device can pair for a while, so that a program on
     /// the network can't connect again and again until it guesses a code.
     /// </summary>
-    public const int WrongCodeLimit = 10;
+    internal const int WrongCodeLimit = 10;
 
     /// <summary>How many devices can wait for a code at once.</summary>
-    public const int RequestLimit = 3;
+    internal const int RequestLimit = 3;
 
     /// <summary>How long a wrong code counts towards <see cref="WrongCodeLimit"/>.</summary>
-    public static readonly TimeSpan WrongCodePeriod = TimeSpan.FromMinutes(10);
+    internal static readonly TimeSpan WrongCodePeriod = TimeSpan.FromMinutes(10);
 
     private readonly Lock gate = new();
     /// <summary>When each wrong code was tried, by a key that is unique to the attempt.</summary>
@@ -121,8 +121,12 @@ public sealed class PairingHost(TrustedDevices trustedDevices)
         {
             return await PairAsync(connection, cancellationToken).ConfigureAwait(false);
         }
-        catch
+        catch (Exception exception)
         {
+            if (exception is PairingException { Error: PairingError.NotPaired })
+            {
+                await connection.TryRefusePairingAsync(PairingError.NotPaired, cancellationToken).ConfigureAwait(false);
+            }
             // Gives the reason time to arrive.
             await connection.FinishAfterFailureAsync(cancellationToken).ConfigureAwait(false);
             throw;
@@ -131,7 +135,7 @@ public sealed class PairingHost(TrustedDevices trustedDevices)
 
     private async Task<TrustedDevice> PairAsync(Connection connection, CancellationToken cancellationToken)
     {
-        var device = connection.Peer;
+        var device = connection.Device;
         var hello = await connection.ReceivePairingAsync(Pairing.ReplyTimeout, cancellationToken).ConfigureAwait(false);
         if (hello.Type != PairingMessage.Request)
         {
@@ -141,6 +145,11 @@ public sealed class PairingHost(TrustedDevices trustedDevices)
         {
             await connection.SendPairingAsync(new() { Type = PairingMessage.Accepted }, cancellationToken).ConfigureAwait(false);
             return trusted;
+        }
+        if (hello.CanEnterCode == false)
+        {
+            await connection.SendPairingAsync(PairingMessage.Refuse(PairingError.NotTrusted), cancellationToken).ConfigureAwait(false);
+            throw new PairingException(PairingError.NotTrusted);
         }
 
         // A device that lost its connection may be asking again.

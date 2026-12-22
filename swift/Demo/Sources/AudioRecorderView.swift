@@ -99,7 +99,6 @@ enum CaptureError: LocalizedError {
     case cameraNotAllowed
     case microphoneNotAllowed
     case noCamera
-    case needsApp
     case recordingFailed
 
     var errorDescription: String? {
@@ -107,15 +106,7 @@ enum CaptureError: LocalizedError {
         case .cameraNotAllowed: "Allow this app to use the camera in Settings, under Privacy & Security."
         case .microphoneNotAllowed: "Allow this app to use the microphone in Settings, under Privacy & Security."
         case .noCamera: "This device has no camera that the app can use."
-        case .needsApp: "The camera and microphone work only in the app that Xcode builds from swift/Demo/CommunicateDemo.xcodeproj, and not with “swift run”."
         case .recordingFailed: "The recording didn’t work."
         }
-    }
-
-    /// Whether the app says why it uses the camera and microphone. The system quits an app that asks
-    /// for them without doing that, and a program that `swift run` starts has nowhere to say it.
-    static var canCapture: Bool {
-        Bundle.main.object(forInfoDictionaryKey: "NSCameraUsageDescription") != nil
-            && Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil
     }
 }

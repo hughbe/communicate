@@ -29,7 +29,7 @@ public readonly record struct ServiceType
     public string BonjourType => $"_{Name}._tcp";
 
     /// <summary>The name to browse for in the <c>local</c> domain, such as <c>_chat._tcp.local</c>.</summary>
-    public string QueryName => $"{BonjourType}.local";
+    internal string QueryName => $"{BonjourType}.local";
 
     /// <summary>Creates a service type from a string, in either form the constructor accepts.</summary>
     public static implicit operator ServiceType(string name) => new(name);

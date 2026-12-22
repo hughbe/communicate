@@ -13,16 +13,10 @@ let package = Package(
     products: [
         .library(name: "Communicate", targets: ["Communicate"]),
         .library(name: "CommunicateUI", targets: ["CommunicateUI"]),
-        .executable(name: "CommunicateDemo", targets: ["CommunicateDemo"]),
     ],
     targets: [
         .target(name: "Communicate", path: "swift/Sources/Communicate"),
         .target(name: "CommunicateUI", dependencies: ["Communicate"], path: "swift/Sources/CommunicateUI"),
-        .executableTarget(
-            name: "CommunicateDemo",
-            dependencies: ["Communicate", "CommunicateUI"],
-            path: "swift/Sources/CommunicateDemo"
-        ),
         .testTarget(name: "CommunicateTests", dependencies: ["Communicate", "CommunicateUI"], path: "swift/Tests/CommunicateTests"),
     ],
     swiftLanguageModes: [.v6]

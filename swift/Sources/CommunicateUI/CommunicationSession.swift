@@ -16,8 +16,9 @@ import Observation
 /// }
 /// ```
 ///
-/// Give the session ``trustedDevices`` to connect only to devices that the user has paired. Then add
-/// ``SwiftUICore/View/pairing(for:)`` to a view, which shows the codes and asks for them.
+/// To connect only to devices that the user has paired, give the session an identity and
+/// ``trustedDevices``, and add ``SwiftUICore/View/pairing(for:)`` to a view. That shows the codes and
+/// asks for them.
 @Observable
 @MainActor
 public final class CommunicationSession {
@@ -35,6 +36,8 @@ public final class CommunicationSession {
         public let direction: Direction
         /// The connection the message travelled on.
         public let connectionID: Connection.ID
+        /// The device that sent the message, or that it was sent to.
+        public let device: RemoteDevice
         public let message: Message
     }
 
@@ -56,7 +59,7 @@ public final class CommunicationSession {
         public let id = UUID()
         public let date: Date
         public let kind: Kind
-        public let device: Connection.RemoteDevice
+        public let device: RemoteDevice
     }
 
     /// A device that the session is trying to connect to again after the connection dropped.
@@ -64,7 +67,7 @@ public final class CommunicationSession {
         /// The ID of the connection that dropped.
         public let id: Connection.ID
         /// The device that the connection was to.
-        public let device: Connection.RemoteDevice
+        public let device: RemoteDevice
         /// The number of the current try, starting from 1.
         public fileprivate(set) var attempt = 1
     }
@@ -88,9 +91,9 @@ public final class CommunicationSession {
     /// When devices connected and disconnected, oldest first.
     public private(set) var events: [Event] = []
     /// The state of the listener while hosting, or `nil` when not hosting.
-    public private(set) var hostingState: Communicator.ListenerState?
+    public private(set) var hostingState: Communicator.HostingState?
     /// The messages that have started to arrive but are not complete, by connection.
-    public private(set) var transfers: [Connection.ID: Connection.Transfer] = [:]
+    public private(set) var transfers: [Connection.ID: Transfer] = [:]
     /// The most recent error, for showing to the user.
     public var lastError: String?
 
@@ -104,7 +107,7 @@ public final class CommunicationSession {
     /// Asks for the codes of devices that this one connects to.
     public let pairingPrompt = PairingPrompt()
 
-    /// Whether the session is publishing this device for others to connect to.
+    /// Whether others can connect to this device.
     public var isHosting: Bool { hostingTask != nil }
     /// Whether the session is looking for other devices.
     public var isBrowsing: Bool { browsingTask != nil }
@@ -127,29 +130,49 @@ public final class CommunicationSession {
     /// The connections that this device said goodbye on. It doesn't matter how they end.
     private var closingConnections: Set<Connection.ID> = []
 
-    /// Creates a session.
+    /// Creates a session that connects to any device and never pairs. The other device mustn't pair
+    /// either.
     ///
     /// - Parameters:
-    ///   - serviceType: The Bonjour service type to publish and browse for.
-    ///   - name: The name other devices see. Defaults to this computer's network name.
-    ///   - identity: The key that proves who this device is. The default is a new one, which
-    ///     other devices can't recognize after the app quits.
-    ///   - trustedDevices: The devices that can connect without a code. If it is `nil`, the session
-    ///     connects to any device and never pairs. Both devices must do the same.
+    ///   - serviceType: The Bonjour service type to advertise and browse for.
+    ///   - name: The name other devices see. Defaults to this device's network name.
+    ///   - maximumMessageSize: The largest message content this side accepts, in bytes.
     public init(
         serviceType: ServiceType,
         name: String = Communicator.defaultName,
-        identity: DeviceIdentity = DeviceIdentity(),
-        trustedDevices: TrustedDevices? = nil
+        maximumMessageSize: Int = Communicator.defaultMaximumMessageSize
+    ) {
+        trustedDevices = nil
+        pairingHost = nil
+        communicator = Communicator(serviceType: serviceType, name: name, maximumMessageSize: maximumMessageSize)
+    }
+
+    /// Creates a session that connects only to devices that the user has paired. The other device must
+    /// pair too.
+    ///
+    /// - Parameters:
+    ///   - serviceType: The Bonjour service type to advertise and browse for.
+    ///   - name: The name other devices see. Defaults to this device's network name.
+    ///   - identity: The key that proves who this device is. Pass one from
+    ///     `DeviceIdentity.stored(in:)`. If it is a new one each time the app runs, the user has to
+    ///     type a code each time.
+    ///   - trustedDevices: The devices that can connect without a code. Devices that pair are added.
+    ///   - maximumMessageSize: The largest message content this side accepts, in bytes.
+    public init(
+        serviceType: ServiceType,
+        name: String = Communicator.defaultName,
+        identity: DeviceIdentity,
+        trustedDevices: TrustedDevices,
+        maximumMessageSize: Int = Communicator.defaultMaximumMessageSize
     ) {
         self.trustedDevices = trustedDevices
-        pairingHost = trustedDevices.map { PairingHost(trustedDevices: $0) }
-        communicator = Communicator(serviceType: serviceType, name: name, identity: identity)
+        pairingHost = PairingHost(trustedDevices: trustedDevices)
+        communicator = Communicator(serviceType: serviceType, name: name, identity: identity, maximumMessageSize: maximumMessageSize)
     }
 
     // MARK: Hosting
 
-    /// Publishes this device so others can connect to it.
+    /// Advertises this device so others can connect to it.
     ///
     /// - Parameters:
     ///   - txtRecord: Details to publish in the Bonjour TXT record. The session adds a random
@@ -163,7 +186,7 @@ public final class CommunicationSession {
         let txtRecord = txtRecord.merging([Self.sessionKey: sessionID]) { $1 }
         hostingTask = Task { [communicator] in
             do {
-                try await communicator.publish(
+                try await communicator.host(
                     txtRecord: txtRecord,
                     port: port,
                     onStateChange: { [weak session = self] state in
@@ -183,7 +206,7 @@ public final class CommunicationSession {
         }
     }
 
-    /// Stops publishing this device and closes the connections it accepted. Connections that
+    /// Stops advertising this device and closes the connections it accepted. Connections that
     /// this device made stay open.
     public func stopHosting() {
         hostingRun += 1
@@ -201,7 +224,7 @@ public final class CommunicationSession {
         let run = browsingRun
         browsingTask = Task { [communicator] in
             do {
-                for try await peers in communicator.peers() {
+                for try await peers in communicator.browse() {
                     guard self.browsingRun == run else { return }
                     self.peers = self.others(in: peers)
                 }
@@ -284,7 +307,7 @@ public final class CommunicationSession {
     }
 
     private func record(_ kind: Event.Kind, _ connection: Connection) {
-        guard let device = connection.peer else { return }
+        guard let device = connection.device else { return }
         events.append(Event(date: .now, kind: kind, device: device))
     }
 
@@ -295,17 +318,22 @@ public final class CommunicationSession {
 
     /// Sends a message to one connection, or to every open connection when `connection` is `nil`.
     ///
+    /// Each connection that it is sent to gets its own entry in the ``log``. If it can't be sent,
+    /// ``lastError`` says why.
+    ///
     /// A message sent just as a connection drops may be lost, and the session doesn't send it again
-    /// after it reconnects. If the drop was already noticed, ``lastError`` says so.
+    /// after it reconnects.
     public func send(_ message: Message, to connection: Connection? = nil) async {
         let targets = connection.map { [$0] } ?? connections
+        if targets.isEmpty { lastError = "The message wasn’t sent, because no device is connected." }
         for target in targets {
             do {
                 try await target.send(message)
-                log.append(Entry(date: .now, direction: .sent, connectionID: target.id, message: message))
+                let device = try await target.opened()
+                log.append(Entry(date: .now, direction: .sent, connectionID: target.id, device: device, message: message))
             } catch {
                 lastError = Connection.isDrop(error)
-                    ? "The message wasn’t sent, because the connection to \(target.peer?.displayName ?? "the other device") was lost."
+                    ? "The message wasn’t sent, because the connection to \(target.device?.name ?? "the other device") was lost."
                     : error.localizedDescription
             }
         }
@@ -388,16 +416,17 @@ public final class CommunicationSession {
             let replacesEarlier = isIncoming && closeEarlierConnections(than: connection)
             if connections.contains(connection) { record(isReady || replacesEarlier ? .reconnected : .connected, connection) }
             while let message = try await connection.receive(progress: { [weak self] transfer in
-                Task { @MainActor in self?.transfers[connection.id] = transfer }
+                let isComplete = transfer.receivedBytes == transfer.totalBytes
+                Task { @MainActor in self?.transfers[connection.id] = isComplete ? nil : transfer }
             }) {
                 transfers[connection.id] = nil
-                log.append(Entry(date: .now, direction: .received, connectionID: connection.id, message: message))
+                log.append(Entry(date: .now, direction: .received, connectionID: connection.id, device: device, message: message))
             }
             // The other side said goodbye. Say goodbye too, and let what this side sent arrive.
             // It also does that when this device connects again, perhaps before that has finished here,
             // and then the devices are still connected.
             let isReplaced = (connections + pendingConnections).contains {
-                $0 != connection && $0.peer?.identity == device.identity
+                $0 != connection && $0.device?.identity == device.identity
             }
             if connections.contains(connection), !isReplaced { record(.disconnectedByOtherDevice, connection) }
             connections.removeAll { $0 == connection }
@@ -412,7 +441,7 @@ public final class CommunicationSession {
                 if connections.contains(connection) { record(.dropped, connection) }
                 // The device that made the connection makes it again, or tells its user that it's lost.
                 if isIncoming { return false }
-                if reconnectionPolicy != nil, connections.contains(connection), connection.peer != nil { return true }
+                if reconnectionPolicy != nil, connections.contains(connection), connection.device != nil { return true }
             }
             lastError = error.localizedDescription
             return false
@@ -424,7 +453,7 @@ public final class CommunicationSession {
     /// any.
     private func closeEarlierConnections(than connection: Connection) -> Bool {
         let earlier = connections.filter {
-            $0 != connection && acceptedConnections.contains($0.id) && $0.peer?.identity == connection.peer?.identity
+            $0 != connection && acceptedConnections.contains($0.id) && $0.device?.identity == connection.device?.identity
         }
         earlier.forEach(close)
         return !earlier.isEmpty
@@ -432,7 +461,7 @@ public final class CommunicationSession {
 
     /// Connects again to the device that `connection` was to. Returns `nil` if the session gave up.
     private func reconnect(_ connection: Connection) async -> Connection? {
-        guard let policy = reconnectionPolicy, let device = connection.peer else { return nil }
+        guard let policy = reconnectionPolicy, let device = connection.device else { return nil }
         let id = connection.id
         reconnections.append(Reconnection(id: id, device: device))
         defer { reconnections.removeAll { $0.id == id } }
@@ -445,7 +474,7 @@ public final class CommunicationSession {
             return nil
         } catch {
             let reason = (error as? ReconnectionError).map { " \($0.localizedDescription)" } ?? ""
-            lastError = "The connection to \(device.displayName) was lost.\(reason)"
+            lastError = "The connection to \(device.name) was lost.\(reason)"
             return nil
         }
     }

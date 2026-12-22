@@ -31,7 +31,7 @@ public class PairingTests
         {
             var host = new Host(devices ?? new TrustedDevices(), codeLifetime);
             var ready = new TaskCompletionSource<int>();
-            host.server = new Communicator("test", "Host", identity).PublishAsync(
+            host.server = new Communicator("test", "Host", identity).HostAsync(
                 async (connection, cancellationToken) =>
                 {
                     try
@@ -49,7 +49,7 @@ public class PairingTests
                     {
                     }
                 },
-                new PublishOptions { Advertise = false, Listening = ready.SetResult },
+                new HostOptions { Advertise = false, Listening = ready.SetResult },
                 host.stop.Token);
             host.Port = await ready.Task.WaitAsync(Limit);
             return host;
@@ -348,6 +348,16 @@ public class PairingTests
 
         await using var sends = await new Client().ConnectAsync(host.Port);
         await sends.SendAsync(Message.FromText("Let me in"));
+        // It finds out that the message was ignored, whether or not it receives.
+        Assert.False(await sends.FinishAsync());
+        AssertOutcome(PairingError.NotPaired, host);
+
+        await using var receives = await new Client().ConnectAsync(host.Port);
+        await receives.SendAsync(Message.FromBytes(new byte[1_000_000]));
+        await receives.CloseAsync();
+        var ignored = await Assert.ThrowsAsync<ProtocolException>(() => receives.ReceiveAsync().WaitAsync(Limit));
+        Assert.Equal(ProtocolError.UnexpectedPairing, ignored.Error);
+        Assert.False(await receives.FinishAsync());
         AssertOutcome(PairingError.NotPaired, host);
 
         await using var sendsLater = await new Client().ConnectAsync(host.Port);
@@ -425,7 +435,7 @@ public class PairingTests
     public async Task An_app_that_pairs_and_one_that_doesnt_get_an_error()
     {
         var error = new TaskCompletionSource<ProtocolError>();
-        await AssertFailsAsync(PairingError.Stopped, () => PairWithImpostorAsync(new Client(), async (connection, cancellationToken) =>
+        await AssertFailsAsync(PairingError.NotPaired, () => PairWithImpostorAsync(new Client(), async (connection, cancellationToken) =>
         {
             try
             {
@@ -470,6 +480,42 @@ public class PairingTests
         }
     }
 
+    [Fact]
+    public async Task An_identity_is_created_once_and_only_the_user_can_read_it()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), $"communicate-{Guid.NewGuid()}");
+        var path = Path.Combine(folder, "identity");
+        try
+        {
+            Directory.CreateDirectory(folder);
+            // Several parts of an app may ask at once.
+            for (var round = 0; round < 50; round++)
+            {
+                File.Delete(path);
+                using var start = new Barrier(8);
+                var identities = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Factory.StartNew(
+                    () =>
+                    {
+                        start.SignalAndWait();
+                        return DeviceIdentity.LoadOrCreate(path).PublicIdentity;
+                    },
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)));
+                Assert.All(identities, identity => Assert.Equal(DeviceIdentity.LoadOrCreate(path).PublicIdentity, identity));
+            }
+            Assert.Equal([path], Directory.GetFiles(folder));
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
+            }
+            await File.WriteAllTextAsync(path, "damaged");
+            Assert.Throws<System.Security.Cryptography.CryptographicException>(() => DeviceIdentity.LoadOrCreate(path));
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData("Zoë’s iPhone 🎹", "Zoë’s iPhone 🎹")]
     [InlineData("  Two\r\nlines\u2028here ", "Two lines here")]
@@ -479,8 +525,8 @@ public class PairingTests
     public void Names_are_made_safe_to_show(string name, string shown)
     {
         var identity = new DeviceIdentity().PublicIdentity;
-        Assert.Equal(shown, new RemoteDevice(name, identity).DisplayName);
-        Assert.Equal(new string('é', 64), new RemoteDevice(new string('é', 100), identity).DisplayName);
+        Assert.Equal(shown, new RemoteDevice(name, identity).Name);
+        Assert.Equal(new string('é', 64), new RemoteDevice(new string('é', 100), identity).Name);
     }
 
     [Theory]
@@ -496,6 +542,7 @@ public class PairingTests
         (PairingMessage Message, string Json)[] messages =
         [
             (new() { Type = PairingMessage.Request, Trusted = true }, """{"trusted":true,"type":"request"}"""),
+            (new() { Type = PairingMessage.Request, Trusted = true, CanEnterCode = false }, """{"canEnterCode":false,"trusted":true,"type":"request"}"""),
             (new() { Type = PairingMessage.Accepted }, """{"type":"accepted"}"""),
             (new() { Type = PairingMessage.CodeNeeded, AttemptsLeft = 3 }, """{"attemptsLeft":3,"type":"codeNeeded"}"""),
             (new() { Type = PairingMessage.Share, Value = [1, 2, 255] }, """{"type":"share","value":"AQL/"}"""),
@@ -508,6 +555,10 @@ public class PairingTests
             Assert.Equal(message.Type, PairingMessage.Decode(Encoding.UTF8.GetBytes(json)).Type);
         }
         Assert.Equal("""{"reason":"declined","type":"refused"}""", Encoding.UTF8.GetString(PairingMessage.Refuse(PairingError.Declined).Encode()));
+        foreach (var reason in (PairingError[])[PairingError.Declined, PairingError.Expired, PairingError.Unavailable, PairingError.NotTrusted, PairingError.NotPaired])
+        {
+            Assert.Equal(reason, Assert.Throws<PairingException>(() => PairingMessage.Decode(PairingMessage.Refuse(reason).Encode())).Error);
+        }
         Assert.Equal(PairingError.Unavailable, Assert.Throws<PairingException>(() => PairingMessage.Decode("""{"type":"refused","reason":"new"}"""u8)).Error);
         foreach (var json in (string[])["{}", "[]", """{"type":"share"}""", """{"type":"request"}""", """{"type":"other"}"""])
         {

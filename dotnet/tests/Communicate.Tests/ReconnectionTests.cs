@@ -115,7 +115,7 @@ public class ReconnectionTests
             var pairing = new PairingHost(devices);
             pairing.RequestsChanged += (_, _) => Interlocked.Increment(ref echo.CodeChanges);
             var ready = new TaskCompletionSource<int>();
-            echo.server = new Communicator("test", "Server", identity).PublishAsync(
+            echo.server = new Communicator("test", "Server", identity).HostAsync(
                 async (connection, cancellationToken) =>
                 {
                     await pairing.AdmitAsync(connection, cancellationToken);
@@ -124,7 +124,7 @@ public class ReconnectionTests
                         await connection.SendAsync(message, cancellationToken);
                     }
                 },
-                new PublishOptions { Advertise = false, Listening = ready.SetResult },
+                new HostOptions { Advertise = false, Listening = ready.SetResult },
                 echo.stop.Token);
             echo.Port = await ready.Task.WaitAsync(Limit);
             return echo;
@@ -171,7 +171,7 @@ public class ReconnectionTests
         {
             var next = await connection.ReconnectAsync(clientTrusts, Quick).WaitAsync(Limit);
             await connection.DisposeAsync();
-            Assert.Equal(serverIdentity.PublicIdentity, next.Peer.Identity);
+            Assert.Equal(serverIdentity.PublicIdentity, next.Device.Identity);
             await ExpectEchoAsync($"round {round}", next);
             relay.Cut();
             await ExpectDropAsync(next);
@@ -179,6 +179,35 @@ public class ReconnectionTests
         }
         await connection.DisposeAsync();
         Assert.Equal(4, relay.Accepted);
+    }
+
+    [Fact]
+    public async Task A_connection_that_keeps_dropping_uses_up_the_tries()
+    {
+        // The other app fails each time, so every new connection drops at once.
+        var ready = new TaskCompletionSource<int>();
+        using var stop = new CancellationTokenSource();
+        var hosting = new Communicator("test", "Server", serverIdentity).HostAsync(
+            (_, _) => throw new InvalidOperationException("The app is broken."),
+            new HostOptions { Advertise = false, Listening = ready.SetResult },
+            stop.Token);
+        var connection = await new Communicator("test", "Client", clientIdentity).ConnectAsync("127.0.0.1", await ready.Task.WaitAsync(Limit));
+        var attempts = new List<int>();
+        var exception = await Assert.ThrowsAsync<ReconnectionException>(async () =>
+        {
+            while (true)
+            {
+                await ExpectDropAsync(connection);
+                var dropped = connection;
+                connection = await dropped.ReconnectAsync(null, Quick with { MaximumAttempts = 4 }, attempts.Add).WaitAsync(Limit);
+                await dropped.DisposeAsync();
+            }
+        });
+        Assert.Equal(ReconnectionError.KeepsDropping, exception.Error);
+        Assert.Equal([1, 2, 3, 4], attempts);
+        await connection.DisposeAsync();
+        await stop.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => hosting.WaitAsync(Limit));
     }
 
     [Fact]
@@ -270,12 +299,9 @@ public class ReconnectionTests
         var exception = await Assert.ThrowsAsync<ReconnectionException>(() => dropped.ReconnectAsync(clientTrusts, Quick).WaitAsync(Limit));
         Assert.Equal(ReconnectionError.PairingNeeded, exception.Error);
         Assert.Equal(2, relay.Accepted);
-        if (!byServer)
-        {
-            // The client left before it asked to pair, so the server never showed a code.
-            await Task.Delay(300);
-            Assert.Equal(0, server.CodeChanges);
-        }
+        // Nobody asked for a code, so the server must not show one.
+        await Task.Delay(300);
+        Assert.Equal(0, server.CodeChanges);
         Assert.Empty(list.All);
     }
 
@@ -285,9 +311,9 @@ public class ReconnectionTests
         var outcome = new TaskCompletionSource<Exception?>();
         using var stop = new CancellationTokenSource();
         var ready = new TaskCompletionSource<int>();
-        var publishing = new Communicator("test", "Server").PublishAsync(
+        var publishing = new Communicator("test", "Server").HostAsync(
             async (connection, cancellationToken) => outcome.SetResult(await Record.ExceptionAsync(() => connection.ReconnectAsync(null, cancellationToken: cancellationToken))),
-            new PublishOptions { Advertise = false, Listening = ready.SetResult },
+            new HostOptions { Advertise = false, Listening = ready.SetResult },
             stop.Token);
         await using (await new Communicator("test", "Client").ConnectAsync("127.0.0.1", await ready.Task.WaitAsync(Limit)))
         {

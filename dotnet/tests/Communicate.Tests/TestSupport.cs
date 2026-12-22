@@ -81,9 +81,9 @@ internal static class TestSupport
         var communicator = new Communicator("test", name);
         var ready = new TaskCompletionSource<int>();
         var stop = new CancellationTokenSource();
-        var server = communicator.PublishAsync(
+        var server = communicator.HostAsync(
             handler,
-            new PublishOptions { Advertise = false, Listening = port => ready.SetResult(port) },
+            new HostOptions { Advertise = false, Listening = port => ready.SetResult(port) },
             stop.Token);
         var finished = await Task.WhenAny(ready.Task, server);
         await finished;

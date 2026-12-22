@@ -36,8 +36,7 @@
 		};
 		EAD766E868F07E8B7B3FB870 /* Sources */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
-			name = Sources;
-			path = ../Sources/CommunicateDemo;
+			path = Sources;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */

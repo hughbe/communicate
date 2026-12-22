@@ -32,7 +32,7 @@ struct PairingTests {
             let communicator = Communicator(serviceType: "test", name: "Host", identity: identity)
             let (pairing, outcomes) = (pairing, outcomes)
             group.addTask {
-                try await communicator.publish(advertise: false, onStateChange: { state in
+                try await communicator.host(advertise: false, onStateChange: { state in
                     if case .ready(let port?) = state { continuation.yield(port) }
                 }) { connection in
                     do {
@@ -376,6 +376,8 @@ struct PairingTests {
 
             let sends = Client().connect(host.port)
             try await sends.send(.text("Let me in"))
+            // It finds out that the message was ignored, whether or not it receives.
+            #expect(await sends.finish() == false)
             let outcome1 = try await host.outcome(1)
             #expect(throws: PairingError.notPaired) { try outcomeError(outcome1) }
 
@@ -385,6 +387,14 @@ struct PairingTests {
             try await sendsLater.send(.text("Let me in"))
             let outcome2 = try await host.outcome(2)
             #expect(throws: PairingError.notPaired) { try outcomeError(outcome2) }
+
+            let receives = Client().connect(host.port)
+            try await receives.send(.data(Data(count: 1_000_000)))
+            await receives.close()
+            await #expect(throws: ProtocolError.unexpectedPairing) { try await receives.receive() }
+            #expect(await receives.finish() == false)
+            let outcome3 = try await host.outcome(3)
+            #expect(throws: PairingError.notPaired) { try outcomeError(outcome3) }
             #expect(host.devices.all.isEmpty && host.pairing.requests.isEmpty)
         }
     }
@@ -474,7 +484,7 @@ struct PairingTests {
             let port = try await startServer(in: &group) { connection in
                 do { _ = try await connection.receive() } catch { errors.append(error) }
             }
-            await #expect(throws: PairingError.stopped) { try await Client().pair(port) { _ in "" } }
+            await #expect(throws: PairingError.notPaired) { try await Client().pair(port) { _ in "" } }
             #expect(errors.values.first as? ProtocolError == .unexpectedPairing)
             group.cancelAll()
         }
@@ -505,7 +515,7 @@ struct PairingTests {
         (String(repeating: "é", count: 100), String(repeating: "é", count: 64)),
     ])
     func names(name: String, shown: String) {
-        #expect(Connection.RemoteDevice(name: name, identity: DeviceIdentity().publicIdentity).displayName == shown)
+        #expect(RemoteDevice(name: name, identity: DeviceIdentity().publicIdentity).name == shown)
     }
 
     @Test("Digits are read from whatever the user typed", arguments: [
@@ -517,12 +527,15 @@ struct PairingTests {
 
     @Test("Pairing frames have the documented JSON", arguments: [
         (PairingMessage.request(trusted: true), #"{"trusted":true,"type":"request"}"#),
+        (.request(trusted: true, canEnterCode: false), #"{"canEnterCode":false,"trusted":true,"type":"request"}"#),
         (.accepted, #"{"type":"accepted"}"#),
         (.codeNeeded(attemptsLeft: 3), #"{"attemptsLeft":3,"type":"codeNeeded"}"#),
         (.share(Data([1, 2, 255])), #"{"type":"share","value":"AQL/"}"#),
         (.proof(Data([1, 2, 255])), #"{"type":"proof","value":"AQL/"}"#),
         (.wrongCode(attemptsLeft: 0), #"{"attemptsLeft":0,"type":"wrongCode"}"#),
         (.refused(.declined), #"{"reason":"declined","type":"refused"}"#),
+        (.refused(.notTrusted), #"{"reason":"notTrusted","type":"refused"}"#),
+        (.refused(.notPaired), #"{"reason":"notPaired","type":"refused"}"#),
     ])
     func json(message: PairingMessage, json: String) throws {
         #expect(String(decoding: try WireProtocol.makeEncoder().encode(message), as: UTF8.self) == json)
@@ -539,7 +552,7 @@ struct PairingTests {
 
     @Test("A session pairs through its prompt before a connection counts as open")
     func session() async throws {
-        let host = CommunicationSession(serviceType: "test", name: "Host", trustedDevices: TrustedDevices(defaults: nil))
+        let host = CommunicationSession(serviceType: "test", name: "Host", identity: DeviceIdentity(), trustedDevices: TrustedDevices(defaults: nil))
         host.startHosting()
         defer { host.stop() }
         try await waitUntil { if case .ready(.some) = host.hostingState { true } else { false } }
@@ -564,8 +577,8 @@ struct PairingTests {
 
     @Test("A session connects by address, and the connection is pending until it pairs")
     func connectByAddress() async throws {
-        let host = CommunicationSession(serviceType: "test", name: "Host", trustedDevices: TrustedDevices(defaults: nil))
-        let guest = CommunicationSession(serviceType: "test", name: "Guest", trustedDevices: TrustedDevices(defaults: nil))
+        let host = CommunicationSession(serviceType: "test", name: "Host", identity: DeviceIdentity(), trustedDevices: TrustedDevices(defaults: nil))
+        let guest = CommunicationSession(serviceType: "test", name: "Guest", identity: DeviceIdentity(), trustedDevices: TrustedDevices(defaults: nil))
         host.startHosting()
         defer { host.stop() }
         try await waitUntil { if case .ready(.some) = host.hostingState { true } else { false } }
@@ -586,14 +599,14 @@ struct PairingTests {
     @Test("Disconnecting a pending connection cancels it, whether or not the device has answered", arguments: [true, false])
     func cancelPending(answers: Bool) async throws {
         try await withThrowingTaskGroup { group in
-            let host = CommunicationSession(serviceType: "test", name: "Host", trustedDevices: TrustedDevices(defaults: nil))
+            let host = CommunicationSession(serviceType: "test", name: "Host", identity: DeviceIdentity(), trustedDevices: TrustedDevices(defaults: nil))
             host.startHosting()
             defer { host.stop() }
             try await waitUntil { if case .ready(.some) = host.hostingState { true } else { false } }
             guard case .ready(let hostPort?) = host.hostingState else { return }
             let silentPort = try await startRawServer(in: &group) { _ in try await Task.sleep(for: .seconds(60)) }
 
-            let guest = CommunicationSession(serviceType: "test", name: "Guest", trustedDevices: TrustedDevices(defaults: nil))
+            let guest = CommunicationSession(serviceType: "test", name: "Guest", identity: DeviceIdentity(), trustedDevices: TrustedDevices(defaults: nil))
             let connection = guest.connect(host: "127.0.0.1", port: answers ? hostPort : silentPort)
             if answers {
                 try await waitUntil { guest.pairingPrompt.request != nil }

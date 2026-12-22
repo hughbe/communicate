@@ -7,8 +7,14 @@ namespace Communicate.Tests;
 public class RobustnessTests
 {
     [Fact]
-    public void The_default_size_limit_is_the_largest_array() =>
-        Assert.Equal(MessageAssembler.DefaultMaximumContentLength, Array.MaxLength);
+    public void Messages_over_256_MB_are_refused_unless_the_app_allows_them()
+    {
+        static byte[] Header(long length) => System.Text.Encoding.UTF8.GetBytes($$"""{"contentType":"public.data","id":1,"length":{{length}}}""");
+        new MessageAssembler().Add(FrameType.Header, Header(256 << 20), out _);
+        var error = Assert.Throws<ProtocolException>(() => new MessageAssembler().Add(FrameType.Header, Header((256 << 20) + 1), out _));
+        Assert.Equal(ProtocolError.MessageTooLarge, error.Error);
+        new MessageAssembler { MaximumContentLength = 1L << 40 }.Add(FrameType.Header, Header(Array.MaxLength), out _);
+    }
 
     [Fact]
     public void Headers_alone_use_little_memory()
@@ -17,7 +23,7 @@ public class RobustnessTests
         var before = GC.GetTotalAllocatedBytes(precise: true);
         for (var id = 0u; id < 100; id++)
         {
-            var header = $$"""{"contentType":"public.data","id":{{id}},"length":1000000000}""";
+            var header = $$"""{"contentType":"public.data","id":{{id}},"length":200000000}""";
             assembler.Add(FrameType.Header, System.Text.Encoding.UTF8.GetBytes(header), out _);
         }
         Assert.True(GC.GetTotalAllocatedBytes(precise: true) - before < 200L << 20);
@@ -32,7 +38,7 @@ public class RobustnessTests
         var sending = connection.SendAsync(Message.FromBytes(new byte[64 << 20]));
         await Task.Delay(500);
         var watch = Stopwatch.StartNew();
-        await connection.FinishAsync(TimeSpan.FromSeconds(1));
+        Assert.False(await connection.FinishAsync(TimeSpan.FromSeconds(1)));
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5));
         await stalled.DisposeAsync();
         await Assert.ThrowsAnyAsync<Exception>(() => sending);

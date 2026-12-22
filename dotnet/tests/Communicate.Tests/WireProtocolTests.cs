@@ -31,7 +31,7 @@ public class WireProtocolTests
             CancellationToken.None,
             Convert.FromHexString(vectors.Handshake.InitiatorEphemeral),
             Convert.FromHexString(vectors.Handshake.Kem.Seed));
-        Assert.Equal("B", connection.Peer.Name);
+        Assert.Equal("B", connection.Device.Name);
         await connection.SendAsync(Message.FromText("Hi"));
         await connection.CloseAsync();
         await server;
@@ -72,14 +72,10 @@ public class WireProtocolTests
             {
                 messages.Add(message);
             }
-            else
-            {
-                progress.Add(transfer!.FractionCompleted);
-            }
+            progress.Add(transfer.FractionCompleted);
         }
         Assert.Equal([small, big], messages);
-        Assert.Equal(3, progress.Count);
-        Assert.Equal(0, progress[0]);
+        Assert.Equal([0, (double)WireProtocol.ChunkSize / big.Content.Length, 0, 1, 1], progress);
     }
 
     [Fact]
@@ -136,6 +132,21 @@ public class MessageTests
             File.Delete(path);
         }
     }
+
+    [Theory]
+    [InlineData("Holiday photo.jpg", "Holiday photo.jpg")]
+    [InlineData("../../evil.txt", "evil.txt")]
+    [InlineData("C:\\Windows\\evil.dll", "evil.dll")]
+    [InlineData("what?\n<1>.txt", "what---1-.txt")]
+    [InlineData("file.txt:stream", "file.txt-stream")]
+    [InlineData("CON.txt", "_CON.txt")]
+    [InlineData("Console.txt", "Console.txt")]
+    [InlineData(" name. . ", "name")]
+    [InlineData("..", null)]
+    [InlineData("folder/", null)]
+    [InlineData(null, null)]
+    public void File_names_cant_lead_out_of_a_folder(string? name, string? fileName) =>
+        Assert.Equal(fileName, Message.FromBytes(Array.Empty<byte>(), name).FileName);
 
     [Theory]
     [InlineData("chat", "_chat._tcp")]

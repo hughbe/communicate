@@ -4,7 +4,7 @@ using System.Text;
 namespace Communicate;
 
 /// <summary>Which side of a <see cref="CodeExchange"/> a device is on.</summary>
-public enum CodeExchangeRole
+internal enum CodeExchangeRole
 {
     /// <summary>The user typed the code on this device.</summary>
     TypesCode,
@@ -18,8 +18,7 @@ public enum CodeExchangeRole
 /// </summary>
 /// <remarks>
 /// <para>
-/// Most apps should use <see cref="PairingHost"/> and <see cref="Connection.PairAsync"/>, which do
-/// everything described here. Use a code exchange only if your app needs to pair in another way.
+/// <see cref="PairingHost"/> and <see cref="Connection.PairAsync"/> use this to pair devices.
 /// </para>
 /// <para>
 /// A <see cref="Connection"/> is always encrypted, but the first time two devices meet, neither
@@ -47,7 +46,7 @@ public enum CodeExchangeRole
 /// first, because that would let an attacker test a guess without being counted.
 /// </para>
 /// </remarks>
-public sealed class CodeExchange
+internal sealed class CodeExchange
 {
     private readonly byte[] binding;
     private readonly byte[] secret;
@@ -66,10 +65,10 @@ public sealed class CodeExchange
     public ReadOnlyMemory<byte> Share => share;
 
     /// <summary>Combines the other side's <see cref="Share"/> with this one.</summary>
-    /// <exception cref="CryptographicException"><paramref name="otherShare"/> is not a share.</exception>
+    /// <exception cref="ProtocolException"><paramref name="otherShare"/> is not a share.</exception>
     public CodeProof CreateProof(ReadOnlySpan<byte> otherShare)
     {
-        var point = P256.PointFromX(otherShare) ?? throw new CryptographicException("The value isn't part of a code exchange.");
+        var point = P256.PointFromX(otherShare) ?? throw new ProtocolException(ProtocolError.MalformedFrame);
         var shared = P256.SharedSecret(secret, point);
         byte[] shares = role == CodeExchangeRole.TypesCode ? [.. share, .. otherShare] : [.. otherShare, .. share];
         return new CodeProof(P256.Hmac(binding, [.. "communicate code key\0"u8, .. shared, .. shares]), role);
@@ -96,7 +95,7 @@ public sealed class CodeExchange
 }
 
 /// <summary>One side's evidence that it knows the code.</summary>
-public sealed class CodeProof
+internal sealed class CodeProof
 {
     private readonly byte[] value;
     private readonly byte[] expected;

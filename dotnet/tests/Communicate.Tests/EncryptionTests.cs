@@ -188,7 +188,7 @@ public class EncryptionTests
         var exchange = new CodeExchange("123456", CodeExchangeRole.ShowsCode, Binding);
         foreach (var share in new byte[][] { [], new byte[31], new byte[33], Enumerable.Repeat((byte)0xFF, 32).ToArray() })
         {
-            Assert.Throws<CryptographicException>(() => exchange.CreateProof(share));
+            Assert.Equal(ProtocolError.MalformedFrame, Assert.Throws<ProtocolException>(() => exchange.CreateProof(share)).Error);
         }
         var identity = new DeviceIdentity();
         var key = identity.PublicIdentity.RawRepresentation.ToArray();
@@ -205,8 +205,8 @@ public class EncryptionTests
     {
         var (phone, computer) = (new DeviceIdentity(), new DeviceIdentity());
         var (client, server) = await ConnectPairAsync(phone, computer);
-        Assert.Equal(new RemoteDevice("Server", computer.PublicIdentity), client.Peer);
-        Assert.Equal(new RemoteDevice("Client", phone.PublicIdentity), server.Peer);
+        Assert.Equal(new RemoteDevice("Server", computer.PublicIdentity), client.Device);
+        Assert.Equal(new RemoteDevice("Client", phone.PublicIdentity), server.Device);
         Assert.Equal(phone.PublicIdentity, DeviceIdentity.FromSecretRepresentation(phone.SecretRepresentation).PublicIdentity);
 
         var types = client.CreateCodeExchange("483920", CodeExchangeRole.TypesCode);

@@ -246,7 +246,7 @@ struct CodeExchangeTests {
         }
         #expect(notOnCurve.count > 100)
         for share in [Data(), Data(count: 31), Data(count: 33), Data(repeating: 0xFF, count: 32)] + notOnCurve.prefix(5) {
-            #expect(throws: CodeExchangeError.invalidShare) { try exchange.proof(for: share) }
+            #expect(throws: ProtocolError.malformedFrame) { try exchange.proof(for: share) }
         }
     }
 }
@@ -342,7 +342,7 @@ struct EncryptedConnectionTests {
             func start(_ communicator: Communicator, _ group: inout ThrowingTaskGroup<Void, any Error>, _ handler: @escaping @Sendable (Connection) async throws -> Void) async throws -> UInt16 {
                 let (ports, continuation) = AsyncStream.makeStream(of: UInt16.self)
                 group.addTask {
-                    try await communicator.publish(advertise: false, onStateChange: { if case .ready(let port?) = $0 { continuation.yield(port) } }, handler: handler)
+                    try await communicator.host(advertise: false, onStateChange: { if case .ready(let port?) = $0 { continuation.yield(port) } }, handler: handler)
                 }
                 for await port in ports { return port }
                 throw CancellationError()
@@ -366,7 +366,7 @@ struct EncryptedConnectionTests {
                 }
             }
 
-            func tryToPair(port: UInt16) async throws -> (device: Connection.RemoteDevice, accepted: Bool) {
+            func tryToPair(port: UInt16) async throws -> (device: RemoteDevice, accepted: Bool) {
                 let connection = Connection(host: "127.0.0.1", port: port, localName: "Phone", identity: phone)
                 let exchange = try await connection.codeExchange(code: code, role: .typesCode)
                 try await connection.send(.data(exchange.share))

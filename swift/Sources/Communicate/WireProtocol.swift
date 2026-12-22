@@ -29,25 +29,25 @@ import UniformTypeIdentifiers
 ///
 /// JSON values are UTF-8 with keys sorted. Because chunks carry their message's ID, a
 /// sender can interleave messages, so a short message does not wait behind a large file.
-public enum WireProtocol {
+enum WireProtocol {
     /// The protocol version this library speaks. A connection to a device that sends a
     /// different version fails with ``ProtocolError/unsupportedVersion(_:)``.
-    public static let version = 1
+    static let version = 1
 
     /// The largest number of content bytes in one chunk frame.
-    public static let chunkSize = 256 * 1024
+    static let chunkSize = 256 * 1024
 
     /// The largest header frame value a receiver accepts.
-    public static let maximumHeaderSize = 1 << 20
+    static let maximumHeaderSize = 1 << 20
 
     /// The largest chunk frame value a receiver accepts, including the message ID.
-    public static let maximumChunkFrameSize = (16 << 20) + 4
+    static let maximumChunkFrameSize = (16 << 20) + 4
 
     /// The largest pairing frame value a receiver accepts.
-    public static let maximumPairingSize = 4096
+    static let maximumPairingSize = 4096
 
     /// The largest hello or handshake frame value a receiver accepts.
-    public static let maximumHandshakeSize = 65_535
+    static let maximumHandshakeSize = 65_535
 
     /// The most frame bytes that fit in one encrypted record.
     static let maximumRecordContent = 65_535 - NoiseCipher.tagLength
@@ -59,10 +59,10 @@ public enum WireProtocol {
     static let prologue = Data("communicate \(version)".utf8)
 
     /// The size of the type and length that start every frame.
-    public static let framePrefixLength = 5
+    static let framePrefixLength = 5
 
     /// The type byte at the start of each frame.
-    public enum FrameType: Int, Sendable {
+    enum FrameType: Int, Sendable {
         /// Names the protocol. Always the first frame on a connection.
         case hello = 1
         /// Starts a message.
@@ -96,7 +96,7 @@ public enum WireProtocol {
     }
 
     /// Encodes a whole frame: the type, the value's length as a big-endian `UInt32`, and the value.
-    public static func frame(_ type: FrameType, _ value: Data) -> Data {
+    static func frame(_ type: FrameType, _ value: Data) -> Data {
         var frame = Data(capacity: framePrefixLength + value.count)
         frame.append(UInt8(type.rawValue))
         withUnsafeBytes(of: UInt32(value.count).bigEndian) { frame.append(contentsOf: $0) }
@@ -133,14 +133,14 @@ public enum WireProtocol {
     }
 
     /// The first frame each side sends.
-    public struct Hello: Codable, Sendable, Hashable {
+    struct Hello: Codable, Sendable, Hashable {
         /// Always `"communicate"`. Lets a receiver reject connections from other protocols.
-        public var protocolName = "communicate"
+        var protocolName = "communicate"
         /// The sender's protocol version.
-        public var version = WireProtocol.version
+        var version = WireProtocol.version
 
         /// Creates a hello for this library's protocol version.
-        public init() {}
+        init() {}
     }
 
     /// What each side says about itself inside the handshake, encrypted.
@@ -150,21 +150,21 @@ public enum WireProtocol {
     }
 
     /// The frame that starts a message.
-    public struct MessageHeader: Codable, Sendable, Hashable {
+    struct MessageHeader: Codable, Sendable, Hashable {
         /// Numbers the sender's messages on this connection. Chunks of the message carry it.
-        public var id: UInt32
+        var id: UInt32
         /// A uniform type identifier, such as `public.png`.
-        public var contentType: String
+        var contentType: String
         /// A name for the content, such as a file name.
-        public var name: String?
+        var name: String?
         /// App-defined key-value pairs. `nil` when the message has none, so the key is
         /// left out of the JSON.
-        public var metadata: [String: String]?
+        var metadata: [String: String]?
         /// The number of content bytes that follow in chunks.
-        public var length: Int
+        var length: Int
 
         /// Creates the header for `message`, sent with the given ID.
-        public init(id: UInt32, message: Message) {
+        init(id: UInt32, message: Message) {
             self.id = id
             contentType = message.contentType.identifier
             name = message.name
@@ -177,7 +177,7 @@ public enum WireProtocol {
 
     /// The frames that send `message` with the given ID, in order: one header and then as
     /// many chunks as the content needs.
-    public static func frames(for message: Message, id: UInt32) throws -> [(type: FrameType, value: Data)] {
+    static func frames(for message: Message, id: UInt32) throws -> [(type: FrameType, value: Data)] {
         [(.header, try headerFrame(for: message, id: id))] + chunkFrames(for: message.content, id: id).map { (.chunk, $0) }
     }
 
@@ -214,51 +214,42 @@ public enum WireProtocol {
     }
 }
 
+/// The state of a message that has started to arrive.
+public struct Transfer: Sendable, Hashable, Identifiable {
+    /// The message's ID, which the connection doesn't use for another message at the same time.
+    public let id: UInt32
+    /// The type of the content that is arriving.
+    public let contentType: UTType
+    /// The name from the message's header, such as a file name.
+    public let name: String?
+    /// The number of content bytes received so far.
+    public let receivedBytes: Int
+    /// The number of content bytes the message has in all.
+    public let totalBytes: Int
+
+    /// The fraction received, from 0 to 1.
+    public var fractionCompleted: Double {
+        totalBytes == 0 ? 1 : Double(receivedBytes) / Double(totalBytes)
+    }
+}
+
 /// Reassembles messages from header and chunk frames.
 ///
 /// ``Connection`` uses one per connection. It is a separate type so it can be tested without
 /// a network.
-public struct MessageAssembler: Sendable {
-    /// The state of a message that has started to arrive.
-    public struct Transfer: Sendable, Hashable, Identifiable {
-        /// The message's ID, from its header.
-        public var id: UInt32
-        /// The type of the content that is arriving.
-        public var contentType: UTType
-        /// The name from the message's header, such as a file name.
-        public var name: String?
-        /// The number of content bytes received so far.
-        public var receivedBytes: Int
-        /// The number of content bytes the message has in all.
-        public var totalBytes: Int
-
-        /// The fraction received, from 0 to 1.
-        public var fractionCompleted: Double {
-            totalBytes == 0 ? 1 : Double(receivedBytes) / Double(totalBytes)
-        }
-    }
-
+struct MessageAssembler: Sendable {
     /// The largest message content this side accepts.
-    public var maximumContentLength: Int
+    let maximumContentLength: Int
 
     private var pending: [UInt32: (header: WireProtocol.MessageHeader, content: Data)] = [:]
 
-    /// Creates an assembler that accepts messages of up to `maximumContentLength` bytes.
-    /// The default is 4 GiB.
-    public init(maximumContentLength: Int = 4 << 30) {
+    init(maximumContentLength: Int = Communicator.defaultMaximumMessageSize) {
         self.maximumContentLength = maximumContentLength
     }
 
-    /// The result of adding a frame.
-    public enum Event: Sendable {
-        /// More of a message arrived, but not all of it.
-        case progress(Transfer)
-        /// A message is complete.
-        case message(Message)
-    }
-
-    /// Adds a header or chunk frame and returns what it changed.
-    public mutating func add(type: WireProtocol.FrameType, value: Data) throws(ProtocolError) -> Event {
+    /// Adds a header or chunk frame. Returns how much of its message has arrived, and the message if
+    /// that is all of it.
+    mutating func add(type: WireProtocol.FrameType, value: Data) throws(ProtocolError) -> (message: Message?, transfer: Transfer) {
         switch type {
         case .hello:
             throw .unexpectedHello
@@ -293,25 +284,19 @@ public struct MessageAssembler: Sendable {
         }
     }
 
-    private mutating func completeIfDone(_ id: UInt32) throws(ProtocolError) -> Event {
+    private mutating func completeIfDone(_ id: UInt32) throws(ProtocolError) -> (Message?, Transfer) {
         guard let (header, content) = pending[id] else { throw .chunkWithoutHeader(id) }
         let contentType = UTType(header.contentType) ?? UTType(importedAs: header.contentType)
-        guard content.count == header.length else {
-            return .progress(Transfer(
-                id: id,
-                contentType: contentType,
-                name: header.name,
-                receivedBytes: content.count,
-                totalBytes: header.length
-            ))
-        }
-        pending[id] = nil
-        return .message(Message(
+        let transfer = Transfer(
+            id: id,
             contentType: contentType,
-            content: content,
             name: header.name,
-            metadata: header.metadata ?? [:]
-        ))
+            receivedBytes: content.count,
+            totalBytes: header.length
+        )
+        guard content.count == header.length else { return (nil, transfer) }
+        pending[id] = nil
+        return (Message(contentType: contentType, content: content, name: header.name, metadata: header.metadata ?? [:]), transfer)
     }
 }
 
@@ -327,7 +312,7 @@ public enum ProtocolError: Error, Sendable, Equatable, LocalizedError {
     case missingHello
     /// A second hello arrived.
     case unexpectedHello
-    /// A frame's type byte was not one of ``WireProtocol/FrameType``.
+    /// A frame had a type that the protocol doesn't define.
     case unknownFrameType(Int)
     /// A frame's value could not be decoded, or a message's chunks carried more bytes than
     /// its header said.
@@ -341,8 +326,8 @@ public enum ProtocolError: Error, Sendable, Equatable, LocalizedError {
     case chunkWithoutHeader(UInt32)
     /// The other side's stream ended before it said goodbye.
     case endedWithoutGoodbye
-    /// The other side asked to pair when this side was waiting for messages. One app uses
-    /// ``PairingHost`` or ``Connection/pair(using:code:)`` and the other doesn't.
+    /// The other device pairs and this one doesn't. Its app uses ``PairingHost`` or
+    /// ``Connection/pair(using:code:)``, so this app has to use the other one.
     case unexpectedPairing
     /// Something that arrived could not be decrypted. It was changed on the way, or it was
     /// encrypted with other keys.
@@ -362,7 +347,7 @@ public enum ProtocolError: Error, Sendable, Equatable, LocalizedError {
         case .duplicateMessageID(let id): "The other device reused message number \(id) before finishing it."
         case .chunkWithoutHeader(let id): "The other device sent content for message \(id) before starting it."
         case .endedWithoutGoodbye: "The connection ended without the other device saying goodbye."
-        case .unexpectedPairing: "The other device asked to pair, but this device wasn’t expecting it."
+        case .unexpectedPairing: "The other device needs to pair, but this app doesn’t."
         case .decryptionFailed: "The connection was closed because something changed the encrypted data on its way here."
         case .handshakeTimedOut: "The other device didn’t answer in time."
         }
