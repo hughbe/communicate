@@ -201,7 +201,8 @@ overloads that take a `JsonTypeInfo<T>` from a `JsonSerializerContext` for AOT a
 ## Sample
 
 `samples/CommunicateChat` is a command-line chat that talks to other copies of itself and to
-the Swift package's `CommunicateDemo` Mac app. Both use the `communicate-demo` service type.
+the Swift package's `CommunicateDemo` app for iPhone, iPad and Mac. Both use the `communicate-demo`
+service type.
 
 ```bash
 dotnet run --project samples/CommunicateChat -- listen

@@ -16,6 +16,7 @@ func rawFrame(_ type: Int, _ value: Data) -> Data {
 /// `handler`. Returns the port once the listener is ready.
 func startRawServer(
     in group: inout ThrowingTaskGroup<Void, any Error>,
+    isolation: isolated (any Actor)? = #isolation,
     handler: @escaping @Sendable (NetworkConnection<TCP>) async throws -> Void
 ) async throws -> UInt16 {
     let (ports, continuation) = AsyncStream.makeStream(of: UInt16.self)

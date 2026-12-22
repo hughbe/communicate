@@ -561,6 +561,57 @@ struct PairingTests {
         try await waitUntil { host.connections.count == 1 }
         await connection.close()
     }
+
+    @Test("A session connects by address, and the connection is pending until it pairs")
+    func connectByAddress() async throws {
+        let host = CommunicationSession(serviceType: "test", name: "Host", trustedDevices: TrustedDevices(defaults: nil))
+        let guest = CommunicationSession(serviceType: "test", name: "Guest", trustedDevices: TrustedDevices(defaults: nil))
+        host.startHosting()
+        defer { host.stop() }
+        try await waitUntil { if case .ready(.some) = host.hostingState { true } else { false } }
+        guard case .ready(let port?) = host.hostingState else { return }
+
+        let connection = guest.connect(host: "127.0.0.1", port: port)
+        try await waitUntil { guest.pairingPrompt.request != nil && host.pairingHost?.requests.isEmpty == false }
+        #expect(guest.pendingConnections == [connection])
+        #expect(guest.connections.isEmpty)
+        guest.pairingPrompt.submit(try #require(host.pairingHost?.requests.first?.code))
+        try await waitUntil { guest.connections == [connection] }
+        #expect(guest.pendingConnections.isEmpty)
+        #expect(guest.lastError == nil)
+        guest.disconnect(connection)
+        try await waitUntil { guest.connections.isEmpty }
+    }
+
+    @Test("Disconnecting a pending connection cancels it, whether or not the device has answered", arguments: [true, false])
+    func cancelPending(answers: Bool) async throws {
+        try await withThrowingTaskGroup { group in
+            let host = CommunicationSession(serviceType: "test", name: "Host", trustedDevices: TrustedDevices(defaults: nil))
+            host.startHosting()
+            defer { host.stop() }
+            try await waitUntil { if case .ready(.some) = host.hostingState { true } else { false } }
+            guard case .ready(let hostPort?) = host.hostingState else { return }
+            let silentPort = try await startRawServer(in: &group) { _ in try await Task.sleep(for: .seconds(60)) }
+
+            let guest = CommunicationSession(serviceType: "test", name: "Guest", trustedDevices: TrustedDevices(defaults: nil))
+            let connection = guest.connect(host: "127.0.0.1", port: answers ? hostPort : silentPort)
+            if answers {
+                try await waitUntil { guest.pairingPrompt.request != nil }
+            } else {
+                try await waitUntil { guest.pendingConnections == [connection] }
+                try await Task.sleep(for: .milliseconds(200))
+                #expect(guest.pendingConnections == [connection])
+            }
+            let start = ContinuousClock.now
+            guest.disconnect(connection)
+            try await waitUntil { guest.pendingConnections.isEmpty }
+            #expect(start.duration(to: .now) < .seconds(5))
+            #expect(guest.connections.isEmpty)
+            #expect(guest.pairingPrompt.request == nil)
+            #expect(guest.lastError == nil)
+            group.cancelAll()
+        }
+    }
 }
 
 private func outcomeError(_ outcome: Result<TrustedDevice, any Error>) throws {

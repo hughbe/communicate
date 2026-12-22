@@ -120,6 +120,14 @@ struct SessionTests {
         guest.startBrowsing()
         await eventually("The guest never found the host.") { !guest.peers.isEmpty }
         #expect(host.isHosting)
+        // A session that hosts and browses finds the others and not itself.
+        host.startBrowsing()
+        guest.startHosting()
+        await eventually("The host never found the guest.") { !host.peers.isEmpty }
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(host.peers.map(\.name) == ["Guest"])
+        #expect(guest.peers.map(\.name) == ["Host"])
+        guest.stopHosting()
         if case .ready = host.hostingState {} else { Issue.record("Hosting state is \(String(describing: host.hostingState)).") }
 
         let connection = guest.connect(to: try #require(guest.peers.first))

@@ -34,9 +34,10 @@ jobs:
         run: swift test
       - name: Test Swift with .NET
         run: scripts/test-interop.sh
-      - name: Build for iOS
+      - name: Build the iPhone demo
         run: >
-          xcodebuild build -scheme CommunicateUI -destination 'generic/platform=iOS'
+          xcodebuild build -project swift/Demo/CommunicateDemo.xcodeproj -scheme 'Communicate Demo'
+          -destination 'generic/platform=iOS'
           -derivedDataPath .build/xcode -quiet CODE_SIGNING_ALLOWED=NO
 
   dotnet:

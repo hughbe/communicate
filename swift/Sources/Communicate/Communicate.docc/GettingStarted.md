@@ -252,4 +252,9 @@ struct ContentView: View {
 With `trustedDevices`, the session pairs every connection, and `pairing(for:)` shows the codes. Leave
 both out if your app doesn't need pairing.
 
-The `CommunicateDemo` target in the package is a complete Mac app built this way.
+While the session waits for a device to answer or for the user to type its code, the connection is in
+`pendingConnections`. Call `disconnect(_:)` to cancel it. To reach a device that Bonjour can't find,
+call `connect(host:port:)`.
+
+The `CommunicateDemo` target in the package is a complete app built this way. It runs on a Mac with
+`swift run CommunicateDemo`, and on an iPhone or iPad from `swift/Demo/CommunicateDemo.xcodeproj`.
