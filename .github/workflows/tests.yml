@@ -1,0 +1,78 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+# A new push to a pull request stops the run for the previous one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  swift:
+    name: Swift
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 11.0.x
+      - name: Show versions
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+      - name: Test
+        run: swift test
+      - name: Test Swift with .NET
+        run: scripts/test-interop.sh
+      - name: Build for iOS
+        run: >
+          xcodebuild build -scheme CommunicateUI -destination 'generic/platform=iOS'
+          -derivedDataPath .build/xcode -quiet CODE_SIGNING_ALLOWED=NO
+
+  dotnet:
+    name: .NET (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          # .NET's own ML-KEM needs OpenSSL 3.5, which Ubuntu 24.04 doesn't have.
+          - name: Linux
+            os: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 11.0.x
+      - name: Test
+        working-directory: dotnet
+        # The list of tests shows whether .NET's own ML-KEM was tested ("useSystem: True").
+        run: dotnet test --logger "console;verbosity=normal"
+
+  test-data:
+    name: Test data
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check that the script still produces testdata/encryption.json
+        run: |
+          python3 scripts/make-test-vectors.py
+          git diff --exit-code testdata

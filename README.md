@@ -113,6 +113,9 @@ outside the project has reviewed it.
 `dotnet test`, run in `dotnet`, does the same for the .NET library. `scripts/test-interop.sh`
 checks that the two libraries can talk to each other.
 
+GitHub runs all of these for every pull request and every change to `master`, with the .NET tests
+on both Windows and Linux.
+
 ## Folders
 
 | Folder | Contents |
