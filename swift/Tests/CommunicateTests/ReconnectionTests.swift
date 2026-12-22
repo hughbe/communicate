@@ -42,10 +42,10 @@ private final class Relay: Sendable {
 
     /// Ends every connection without a goodbye. While `blocked` is true, new ones end at once.
     func cut(blocked: Bool = false) {
-        let cuts = state.withLock {
-            $0.isBlocked = blocked
-            defer { $0.cuts = [] }
-            return $0.cuts
+        let cuts = state.withLock { state in
+            state.isBlocked = blocked
+            defer { state.cuts = [] }
+            return state.cuts
         }
         cuts.forEach { $0.finish() }
     }
