@@ -5,10 +5,13 @@ import UniformTypeIdentifiers
 
 /// A small Mac app that hosts or joins other Communicate devices and exchanges text, images
 /// and files with them. Run it with `swift run CommunicateDemo` on two Macs on the same
-/// network, or twice on one Mac.
+/// network, or twice on one Mac. It forgets the devices it paired with when it quits.
 @main
 struct CommunicateDemoApp: App {
-    @State private var session = CommunicationSession(serviceType: "communicate-demo")
+    @State private var session = CommunicationSession(
+        serviceType: "communicate-demo",
+        trustedDevices: TrustedDevices(defaults: nil)
+    )
 
     init() {
         // `swift run` starts a bare executable, which macOS doesn't give a Dock icon or
@@ -59,6 +62,7 @@ struct ContentView: View {
                              : "\(session.connections.count) Connected")
         }
         .task { session.startBrowsing() }
+        .pairing(for: session)
         .fileImporter(isPresented: $isImporting, allowedContentTypes: [.item]) { result in
             guard case .success(let url) = result else { return }
             Task { await sendFile(at: url) }

@@ -104,11 +104,11 @@ public class WireProtocolTests
     [Fact]
     public void Hellos_from_other_protocols_and_versions_are_rejected()
     {
-        Assert.Equal(ProtocolError.NotCommunicate, Assert.Throws<ProtocolException>(() => WireProtocol.CheckHello("""{"protocolName":"other","version":2}"""u8)).Error);
-        var version = Assert.Throws<ProtocolException>(() => WireProtocol.CheckHello("""{"protocolName":"communicate","version":1}"""u8));
-        Assert.Equal((ProtocolError.UnsupportedVersion, 1L), (version.Error, version.Value));
+        Assert.Equal(ProtocolError.NotCommunicate, Assert.Throws<ProtocolException>(() => WireProtocol.CheckHello("""{"protocolName":"other","version":1}"""u8)).Error);
+        var version = Assert.Throws<ProtocolException>(() => WireProtocol.CheckHello("""{"protocolName":"communicate","version":2}"""u8));
+        Assert.Equal((ProtocolError.UnsupportedVersion, 2L), (version.Error, version.Value));
         Assert.Equal(ProtocolError.MalformedFrame, Assert.Throws<ProtocolException>(() => WireProtocol.CheckHello("nope"u8)).Error);
-        WireProtocol.CheckHello("""{"version":3,"protocolName":"communicate","extra":true}"""u8);
+        WireProtocol.CheckHello("""{"version":1,"protocolName":"communicate","extra":true}"""u8);
     }
 }
 

@@ -4,9 +4,13 @@
 //   communicate-chat listen [--port N] [--no-bonjour]   Accept connections and chat with them.
 //   communicate-chat connect <host> <port>              Connect to a device and chat with it.
 //   communicate-chat browse                             List devices on the network (Windows only).
-//   communicate-chat echo [--port N]                    Send every message back, for testing.
+//   communicate-chat echo [--port N] [--no-bonjour]     Send every message back, for testing.
 //   communicate-chat send <host> <port> [--text T]... [--file PATH]...
 //                                                       Send messages, then print the replies.
+//
+// Devices pair with a code first. It is shown on the device that was connected to. This program
+// forgets the devices it paired with when it quits. With --no-pairing at the end, any of these
+// commands talk to apps that don't pair.
 //
 // While chatting, type a line to send it as text, or "/file PATH" to send a file.
 
@@ -15,6 +19,19 @@ using System.Globalization;
 using Communicate;
 
 var communicator = new Communicator("communicate-demo");
+var pairs = !args.Contains("--no-pairing");
+args = [.. args.Where(argument => argument != "--no-pairing")];
+var trustedDevices = new TrustedDevices();
+var pairing = new PairingHost(trustedDevices);
+var shown = new ConcurrentDictionary<PairingRequest, bool>();
+pairing.RequestsChanged += (_, _) =>
+{
+    foreach (var request in pairing.Requests.Where(request => shown.TryAdd(request, true)))
+    {
+        // Tests read this line to find the code.
+        Console.WriteLine($"Code for {request.Device.DisplayName}: {request.Code}");
+    }
+};
 using var quit = new CancellationTokenSource();
 Console.CancelKeyPress += (_, eventArgs) =>
 {
@@ -38,7 +55,7 @@ catch (OperationCanceledException)
 {
     return 0;
 }
-catch (Exception exception) when (exception is System.Net.Sockets.SocketException or IOException or ProtocolException or ArgumentException or FormatException)
+catch (Exception exception) when (exception is System.Net.Sockets.SocketException or IOException or ProtocolException or PairingException or ArgumentException or FormatException)
 {
     Console.Error.WriteLine(exception.Message);
     return 1;
@@ -50,6 +67,7 @@ async Task<int> ListenAsync(string[] options)
     var publishing = communicator.PublishAsync(
         async (connection, cancellationToken) =>
         {
+            await AdmitAsync(connection, cancellationToken);
             connections[connection] = true;
             try
             {
@@ -76,6 +94,7 @@ async Task<int> ListenAsync(string[] options)
 async Task<int> ConnectAsync(string host, int port)
 {
     await using var connection = await communicator.ConnectAsync(host, port, quit.Token);
+    await PairAsync(connection);
     Console.WriteLine($"Connected to {connection.RemoteEndPoint}. Type a message and press Return.");
     var printing = PrintMessagesAsync(connection, quit.Token);
     await ChatAsync(() => [connection]);
@@ -100,6 +119,7 @@ async Task<int> EchoAsync(string[] options)
     await communicator.PublishAsync(
         async (connection, cancellationToken) =>
         {
+            await AdmitAsync(connection, cancellationToken);
             await foreach (var message in connection.ReceiveAllAsync(cancellationToken))
             {
                 var metadata = new Dictionary<string, string>(message.Metadata) { ["echo"] = "true" };
@@ -125,6 +145,7 @@ async Task<int> SendAsync(string host, int port, string[] options)
     }
 
     await using var connection = await communicator.ConnectAsync(host, port, quit.Token);
+    await PairAsync(connection);
     var printing = PrintMessagesAsync(connection, quit.Token);
     foreach (var message in messages)
     {
@@ -134,6 +155,44 @@ async Task<int> SendAsync(string host, int port, string[] options)
     await printing;
     await connection.FinishAsync(cancellationToken: quit.Token);
     return 0;
+}
+
+// Lets in a device that connected to this one, once it has paired.
+async Task AdmitAsync(Connection connection, CancellationToken cancellationToken)
+{
+    if (!pairs)
+    {
+        return;
+    }
+    try
+    {
+        var device = await pairing.AdmitAsync(connection, cancellationToken);
+        Console.WriteLine($"Paired with {device.Name}.");
+    }
+    catch (Exception exception) when (exception is PairingException or ProtocolException)
+    {
+        Console.WriteLine($"{connection.Peer.DisplayName}: {exception.Message}");
+        throw;
+    }
+}
+
+// Pairs with the device that this one connected to.
+async Task PairAsync(Connection connection)
+{
+    if (!pairs)
+    {
+        return;
+    }
+    await connection.PairAsync(
+        trustedDevices,
+        async (request, cancellationToken) =>
+        {
+            Console.Error.WriteLine(request.IsRetry
+                ? $"That code wasn't right. Tries left: {request.AttemptsLeft}."
+                : $"Enter the code shown on {request.Device.DisplayName}:");
+            return await Task.Run(Console.In.ReadLine, cancellationToken) ?? throw new OperationCanceledException();
+        },
+        quit.Token);
 }
 
 PublishOptions PublishOptions(string[] options) => new()
@@ -201,8 +260,9 @@ static int Usage()
           communicate-chat listen [--port N] [--no-bonjour]
           communicate-chat connect <host> <port>
           communicate-chat browse
-          communicate-chat echo [--port N]
+          communicate-chat echo [--port N] [--no-bonjour]
           communicate-chat send <host> <port> [--text T]... [--file PATH]...
+        Add --no-pairing to talk to apps that don't pair.
         """);
     return 1;
 }

@@ -18,6 +18,10 @@ public enum CodeExchangeRole
 /// </summary>
 /// <remarks>
 /// <para>
+/// Most apps should use <see cref="PairingHost"/> and <see cref="Connection.PairAsync"/>, which do
+/// everything described here. Use a code exchange only if your app needs to pair in another way.
+/// </para>
+/// <para>
 /// A <see cref="Connection"/> is always encrypted, but the first time two devices meet, neither
 /// knows whether it reached the right one. Another device could be in between, connected to
 /// both. To rule that out, show a short random code on one device and ask the user to type it on

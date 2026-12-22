@@ -115,7 +115,7 @@ struct LoopbackTests {
     func endWithoutGoodbye() async throws {
         try await withThrowingTaskGroup { group in
             let port = try await startRawServer(in: &group) { channel in
-                let hello = rawFrame(1, Data(#"{"protocolName":"communicate","version":3}"#.utf8))
+                let hello = rawFrame(1, Data(#"{"protocolName":"communicate","version":1}"#.utf8))
                 try await channel.send(hello, endOfStream: true)
                 // Stay open, so the client sees a clean end of stream rather than a reset.
                 try await Task.sleep(for: .seconds(30))

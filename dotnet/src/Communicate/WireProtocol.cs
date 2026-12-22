@@ -17,10 +17,12 @@ public enum FrameType : byte
     Goodbye = 4,
     /// <summary>Carries a handshake message.</summary>
     Handshake = 5,
+    /// <summary>Carries one step of pairing.</summary>
+    Pairing = 6,
 }
 
 /// <summary>
-/// Constants and encoding for version 3 of the Communicate protocol.
+/// Constants and encoding for version 1 of the Communicate protocol.
 /// </summary>
 /// <remarks>
 /// <c>swift/Sources/Communicate/Communicate.docc/Protocol.md</c> in the repository is the full
@@ -30,7 +32,7 @@ public enum FrameType : byte
 public static class WireProtocol
 {
     /// <summary>The protocol version this library speaks.</summary>
-    public const int Version = 3;
+    public const int Version = 1;
 
     /// <summary>The protocol name every hello carries.</summary>
     public const string ProtocolName = "communicate";
@@ -47,6 +49,9 @@ public static class WireProtocol
     /// <summary>The size of the type and length that start every frame.</summary>
     public const int FramePrefixLength = 5;
 
+    /// <summary>The largest pairing frame a receiver accepts.</summary>
+    public const int MaximumPairingSize = 4096;
+
     /// <summary>The largest hello or handshake frame a receiver accepts.</summary>
     public const int MaximumHandshakeSize = 65_535;
 
@@ -57,7 +62,7 @@ public static class WireProtocol
     internal static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(10);
 
     /// <summary>Both sides mix this into the handshake, which fails if they disagree about it.</summary>
-    internal static ReadOnlySpan<byte> Prologue => "communicate 3"u8;
+    internal static ReadOnlySpan<byte> Prologue => "communicate 1"u8;
 
     /// <summary>Writes a frame's type and big-endian length into <paramref name="destination"/>.</summary>
     public static void WriteFramePrefix(Span<byte> destination, FrameType type, int length)
@@ -136,6 +141,7 @@ public static class WireProtocol
             FrameType.Hello or FrameType.Handshake => MaximumHandshakeSize,
             FrameType.Header or FrameType.Goodbye => MaximumHeaderSize,
             FrameType.Chunk => MaximumChunkSize,
+            FrameType.Pairing => MaximumPairingSize,
             _ => throw new ProtocolException(ProtocolError.UnknownFrameType, prefix[0]),
         };
         return length <= limit ? (type, (int)length) : throw new ProtocolException(ProtocolError.MessageTooLarge);
@@ -203,4 +209,5 @@ public sealed record MessageHeader
 [JsonSerializable(typeof(Hello))]
 [JsonSerializable(typeof(Introduction))]
 [JsonSerializable(typeof(MessageHeader))]
+[JsonSerializable(typeof(PairingMessage))]
 internal sealed partial class ProtocolJsonContext : JsonSerializerContext;

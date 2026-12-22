@@ -14,9 +14,8 @@ namespace Communicate;
 /// <para>
 /// Everything sent on a connection is encrypted, and each side has proved its
 /// <see cref="PublicIdentity"/> to the other by the time you get it. Encryption doesn't tell you
-/// whose device you reached, so before you send anything private, compare
-/// <see cref="RemoteDevice.Identity"/> of <see cref="Peer"/> with one you saved, or use a
-/// <see cref="CodeExchange"/>.
+/// whose device you reached, so pair the devices before you send anything private. The device that
+/// connected calls <see cref="PairAsync"/>, and the other calls <see cref="PairingHost.AdmitAsync"/>.
 /// </para>
 /// <para>
 /// When this side has nothing more to send, call <see cref="CloseAsync(CancellationToken)"/>, keep
@@ -421,23 +420,9 @@ public sealed class Connection : IAsyncDisposable
         await readLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            while (!ReceivedGoodbye)
+            while (await ReadFrameAsync(cancellationToken).ConfigureAwait(false) is var (type, value))
             {
-                await DecryptAtLeastAsync(WireProtocol.FramePrefixLength, cancellationToken).ConfigureAwait(false);
-                var (type, length) = WireProtocol.ReadFramePrefix(decrypted.AsSpan(decryptedStart));
-                await DecryptAtLeastAsync(WireProtocol.FramePrefixLength + length, cancellationToken).ConfigureAwait(false);
-                var start = decryptedStart + WireProtocol.FramePrefixLength;
-                decryptedStart = start + length;
-                if (type == FrameType.Goodbye)
-                {
-                    lock (closingLock)
-                    {
-                        receivedGoodbye = true;
-                    }
-                    ShutDownSendingIfDone();
-                    break;
-                }
-                if (assembler.Add(type, decrypted.AsSpan(start, length), out var transfer) is { } message)
+                if (assembler.Add(type, value.Span, out var transfer) is { } message)
                 {
                     return message;
                 }
@@ -452,6 +437,33 @@ public sealed class Connection : IAsyncDisposable
         {
             readLock.Release();
         }
+    }
+
+    /// <summary>
+    /// Reads the next frame, or returns <see langword="null"/> once the other side has said goodbye.
+    /// The value is valid until the next read. The caller must hold <see cref="readLock"/>.
+    /// </summary>
+    private async Task<(FrameType Type, ReadOnlyMemory<byte> Value)?> ReadFrameAsync(CancellationToken cancellationToken)
+    {
+        if (ReceivedGoodbye)
+        {
+            return null;
+        }
+        await DecryptAtLeastAsync(WireProtocol.FramePrefixLength, cancellationToken).ConfigureAwait(false);
+        var (type, length) = WireProtocol.ReadFramePrefix(decrypted.AsSpan(decryptedStart));
+        await DecryptAtLeastAsync(WireProtocol.FramePrefixLength + length, cancellationToken).ConfigureAwait(false);
+        var start = decryptedStart + WireProtocol.FramePrefixLength;
+        decryptedStart = start + length;
+        if (type != FrameType.Goodbye)
+        {
+            return (type, decrypted.AsMemory(start, length));
+        }
+        lock (closingLock)
+        {
+            receivedGoodbye = true;
+        }
+        ShutDownSendingIfDone();
+        return null;
     }
 
     /// <summary>
@@ -514,6 +526,192 @@ public sealed class Connection : IAsyncDisposable
         catch (EndOfStreamException)
         {
             throw new ProtocolException(ProtocolError.EndedWithoutGoodbye);
+        }
+    }
+
+    // Pairing
+
+    /// <summary>
+    /// Pairs with the device this one connected to, which must call <see cref="PairingHost.AdmitAsync"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Call it once, before you send or receive messages. If the devices already trust each other it
+    /// returns straight away. Otherwise the other device shows a code, and <paramref name="code"/> is
+    /// called to ask the user for it. After a wrong code it is called again, up to three times in all.
+    /// </para>
+    /// <para>
+    /// When it returns, the other device has proved that it is one that the user paired with. If it
+    /// throws, the connection is closed and must not be used.
+    /// </para>
+    /// <code>
+    /// await using var connection = await communicator.ConnectAsync(peer);
+    /// var device = await connection.PairAsync(trustedDevices, (request, cancellationToken) =>
+    ///     AskUserAsync($"Enter the code shown on {request.Device.DisplayName}", cancellationToken));
+    /// </code>
+    /// </remarks>
+    /// <param name="trustedDevices">The devices to connect to without a code. A device that pairs is added.</param>
+    /// <param name="code">Returns the code that the user typed. Throw from it if the user gives up. Its token is cancelled if the other device stops first.</param>
+    /// <param name="cancellationToken">Cancels pairing.</param>
+    /// <returns>The device at the other end.</returns>
+    /// <exception cref="PairingException">The devices didn't pair.</exception>
+    /// <exception cref="ProtocolException">The other side broke the protocol.</exception>
+    public async Task<TrustedDevice> PairAsync(
+        TrustedDevices trustedDevices,
+        Func<CodeRequest, CancellationToken, Task<string>> code,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(trustedDevices);
+        ArgumentNullException.ThrowIfNull(code);
+        try
+        {
+            return await PairAsClientAsync(trustedDevices, code, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await FinishAfterFailureAsync(cancellationToken).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private async Task<TrustedDevice> PairAsClientAsync(
+        TrustedDevices trustedDevices,
+        Func<CodeRequest, CancellationToken, Task<string>> code,
+        CancellationToken cancellationToken)
+    {
+        var isTrusted = trustedDevices.Contains(Peer.Identity);
+        await SendPairingAsync(new() { Type = PairingMessage.Request, Trusted = isTrusted }, cancellationToken).ConfigureAwait(false);
+        var reply = await ReceivePairingAsync(Pairing.ReplyTimeout, cancellationToken).ConfigureAwait(false);
+        // A device that this one doesn't trust can't let itself off showing a code.
+        if (reply.Type == PairingMessage.Accepted && isTrusted && trustedDevices.TryRecognize(Peer, out var trusted))
+        {
+            return trusted;
+        }
+        if (reply is not { Type: PairingMessage.CodeNeeded, AttemptsLeft: > 0 })
+        {
+            throw new ProtocolException(ProtocolError.MalformedFrame);
+        }
+
+        var request = new CodeRequest(Peer, Math.Min(reply.AttemptsLeft.Value, Pairing.AttemptsPerCode), IsRetry: false);
+        while (true)
+        {
+            var (exchange, share) = await ExchangeSharesAsync(request, code, cancellationToken).ConfigureAwait(false);
+            var proof = exchange.CreateProof(share);
+            await SendPairingAsync(new() { Type = PairingMessage.Proof, Value = proof.Value.ToArray() }, cancellationToken).ConfigureAwait(false);
+            reply = await ReceivePairingAsync(Pairing.ReplyTimeout, cancellationToken).ConfigureAwait(false);
+            if (reply.Type != PairingMessage.WrongCode)
+            {
+                return proof.Matches(reply.ValueOf(PairingMessage.Proof))
+                    ? trustedDevices.Trust(Peer)
+                    : throw new PairingException(PairingError.Unverified);
+            }
+            // A device that pretends to be the host gets one guess at the code for each code the user
+            // types, so don't let it ask for more of them than a real one would.
+            request = request with { AttemptsLeft = Math.Min(reply.AttemptsLeft!.Value, request.AttemptsLeft - 1), IsRetry = true };
+            if (request.AttemptsLeft <= 0)
+            {
+                throw new PairingException(PairingError.TooManyWrongCodes);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Asks for a code and swaps shares. Keeps reading while the user types, to notice at once if the
+    /// host stops.
+    /// </summary>
+    private async Task<(CodeExchange Exchange, byte[] Share)> ExchangeSharesAsync(
+        CodeRequest request,
+        Func<CodeRequest, CancellationToken, Task<string>> code,
+        CancellationToken cancellationToken)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var reading = ReceivePairingAsync(stop.Token);
+        try
+        {
+            string typed;
+            try
+            {
+                var typing = code(request, stop.Token);
+                if (await Task.WhenAny(reading, typing).ConfigureAwait(false) == reading)
+                {
+                    // Throws the reason if the host stopped. Nothing else should arrive yet.
+                    await reading.ConfigureAwait(false);
+                    throw new ProtocolException(ProtocolError.MalformedFrame);
+                }
+                typed = await typing.ConfigureAwait(false);
+            }
+            catch when (!reading.IsCompleted)
+            {
+                // The user gave up. The read is cancelled after this.
+                await CloseAsync(cancellationToken).ConfigureAwait(false);
+                throw;
+            }
+            var exchange = CreateCodeExchange(Pairing.Digits(typed), CodeExchangeRole.TypesCode);
+            await SendPairingAsync(new() { Type = PairingMessage.Share, Value = exchange.Share.ToArray() }, cancellationToken).ConfigureAwait(false);
+            var reply = await reading.WaitAsync(Pairing.ReplyTimeout, cancellationToken).ConfigureAwait(false);
+            return (exchange, reply.ValueOf(PairingMessage.Share));
+        }
+        catch (TimeoutException)
+        {
+            throw new ProtocolException(ProtocolError.HandshakeTimedOut);
+        }
+        finally
+        {
+            await stop.CancelAsync().ConfigureAwait(false);
+            await ((Task)reading).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    internal Task SendPairingAsync(PairingMessage message, CancellationToken cancellationToken = default) =>
+        SendFrameAsync(FrameType.Pairing, message.Encode(), cancellationToken);
+
+    /// <summary>Waits for the next pairing frame.</summary>
+    /// <exception cref="PairingException">The other side refused to pair, said goodbye, or sent a message instead.</exception>
+    internal async Task<PairingMessage> ReceivePairingAsync(CancellationToken cancellationToken = default)
+    {
+        await readLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (await ReadFrameAsync(cancellationToken).ConfigureAwait(false) is not var (type, value))
+            {
+                throw new PairingException(PairingError.Stopped);
+            }
+            return type switch
+            {
+                FrameType.Pairing => PairingMessage.Decode(value.Span),
+                FrameType.Header or FrameType.Chunk => throw new PairingException(PairingError.NotPaired),
+                _ => throw new ProtocolException(ProtocolError.MalformedFrame),
+            };
+        }
+        finally
+        {
+            readLock.Release();
+        }
+    }
+
+    internal async Task<PairingMessage> ReceivePairingAsync(TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        using var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        source.CancelAfter(timeout);
+        try
+        {
+            return await ReceivePairingAsync(source.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new ProtocolException(ProtocolError.HandshakeTimedOut);
+        }
+    }
+
+    /// <summary>Closes a connection that couldn't pair, without hiding the reason.</summary>
+    internal async Task FinishAfterFailureAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await FinishAsync(Pairing.ClosingTimeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is OperationCanceledException or PairingException)
+        {
         }
     }
 

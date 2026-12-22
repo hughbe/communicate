@@ -2,7 +2,7 @@
 
 This library lets a Windows PC find and talk to devices running Communicate: iPhones, iPads,
 Macs and Apple Vision Pro using the Swift package, and other PCs using this library. It speaks
-version 3 of the [Communicate protocol](../swift/Sources/Communicate/Communicate.docc/Protocol.md).
+version 1 of the [Communicate protocol](../swift/Sources/Communicate/Communicate.docc/Protocol.md).
 
 ```csharp
 using Communicate;
@@ -106,11 +106,50 @@ large messages, call `ReceiveAsync` with an `IProgress<Transfer>`. `ReceiveAsync
 `null` after the other side's goodbye, and throws `ProtocolException` if the other side breaks
 the protocol or disconnects without saying goodbye.
 
-### Checking whose device you reached
+### Pairing
 
 Every connection is encrypted, and nobody on the network can read or change what you send. Any
-device can claim any name, though, so check `connection.Peer.Identity` before you send anything
-private. It is a public key that the other device has proved to have.
+device can claim any name, though, and any device can connect to yours. Pairing lets the user decide
+which devices to trust. The first time two devices connect, one shows a six-digit code and the user
+types it on the other. After that either one can connect to the other without a code.
+
+Make one list of trusted devices, which is saved in a file:
+
+```csharp
+var trustedDevices = new TrustedDevices(Path.Combine(appDataFolder, "devices.json"));
+```
+
+The device that accepts connections shows the code. Call `AdmitAsync` first in your handler, and
+show the code of each of the host's `Requests`:
+
+```csharp
+var pairing = new PairingHost(trustedDevices);
+pairing.RequestsChanged += (_, _) => ShowCodes(pairing.Requests);
+await communicator.PublishAsync(async (connection, cancellationToken) =>
+{
+    var device = await pairing.AdmitAsync(connection, cancellationToken);
+    await foreach (var message in connection.ReceiveAllAsync(cancellationToken))
+    {
+        Console.WriteLine($"{device.Name}: {message.Text}");
+    }
+});
+```
+
+The device that connects asks for the code. Call `PairAsync` before you send anything. It calls your
+function only when a code is needed, and again if the code was wrong:
+
+```csharp
+await using var connection = await communicator.ConnectAsync(peer);
+await connection.PairAsync(trustedDevices, (request, cancellationToken) =>
+    AskUserAsync($"Enter the code shown on {request.Device.DisplayName}", cancellationToken));
+await connection.SendAsync(Message.FromText("Something private"));
+```
+
+Both apps have to pair. If only one does, its connections fail with an error. `PairingException`
+says why two devices didn't pair.
+
+`RequestsChanged` and `TrustedDevices.Changed` are raised on whichever thread made the change, so
+switch to your app's main thread before you update its windows.
 
 Save your app's own `DeviceIdentity` so that other devices can recognize it next time. Protect
 it, because anyone who has it can pretend to be this device:
@@ -132,10 +171,6 @@ var communicator = new Communicator("chat", identity: identity);
 
 `ProtectedData` works on Windows and is in the `System.Security.Cryptography.ProtectedData`
 package.
-
-The first time two devices meet, show a short random code on one, ask the user to type it on the
-other, and check it with `connection.CreateCodeExchange`. The documentation of `CodeExchange`
-lists the steps.
 
 ### Closing
 
@@ -176,7 +211,9 @@ dotnet run --project samples/CommunicateChat -- listen
 dotnet run --project samples/CommunicateChat -- connect 192.168.1.20 52000
 ```
 
-Run it with no arguments to see every command.
+The program that accepts the connection prints a pairing code, and the other asks for it. The sample
+doesn't save the devices it paired with, so it asks each time it runs. Add `--no-pairing` to talk to
+an app that doesn't pair. Run it with no arguments to see every command.
 
 ## Tests
 

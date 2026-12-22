@@ -7,11 +7,10 @@ import Synchronization
 ///
 /// The connection opens as soon as it is created, and everything it sends is encrypted. Each side
 /// proves its ``PublicIdentity`` to the other before any message is sent. Encryption doesn't tell
-/// you whose device you reached, so before you send anything private, compare
-/// ``RemoteDevice/identity`` with one you saved, or use a ``CodeExchange``.
+/// you whose device you reached, so pair the devices before you send anything private. The device
+/// that connected calls ``pair(using:code:)``, and the other calls ``PairingHost/admit(_:)``.
 ///
-/// When you have nothing
-/// more to send, call ``close()``, keep receiving until ``receive(progress:)`` returns `nil`,
+/// When you have nothing more to send, call ``close()``, keep receiving until ``receive(progress:)`` returns `nil`,
 /// and then call ``finish(timeout:)``, so that everything you sent reaches the other side
 /// before the connection is released. A ``Communicator/publish(advertise:txtRecord:port:onStateChange:handler:)``
 /// handler only needs to return: the communicator finishes the connection for you.
@@ -37,6 +36,12 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
         public var name: String
         /// The public key that the device proved to have.
         public var identity: PublicIdentity
+
+        /// Creates a description of a device, for example for a preview.
+        public init(name: String, identity: PublicIdentity) {
+            self.name = name
+            self.identity = identity
+        }
     }
 
     /// What the handshake produced.
@@ -254,7 +259,7 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
         }
     }
 
-    private static func withTimeout<Value: Sendable>(
+    static func withTimeout<Value: Sendable>(
         _ timeout: Duration,
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
@@ -384,14 +389,8 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     public func receive(progress: (@Sendable (Transfer) -> Void)? = nil) async throws -> Message? {
         let writer = try await opening.valueUnlessCancelled.writer
         while true {
-            if closing.withLock({ $0.receivedGoodbye }) { return nil }
-
-            let (type, value) = try await readFrame()
-            if type == .goodbye {
-                closing.withLock { $0.receivedGoodbye = true }
-                await sendEndOfStreamIfDone(writer)
-                return nil
-            }
+            guard let (type, value) = try await readFrameUntilGoodbye(writer) else { return nil }
+            if type == .pairing { throw ProtocolError.unexpectedPairing }
 
             let event = try receiving.state.withLock { state throws(ProtocolError) in
                 try state.assembler.add(type: type, value: value)
@@ -403,6 +402,16 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
                 return message
             }
         }
+    }
+
+    /// Reads the next frame, or returns `nil` once the other side has said goodbye.
+    private func readFrameUntilGoodbye(_ writer: RecordWriter) async throws -> (WireProtocol.FrameType, Data)? {
+        if closing.withLock({ $0.receivedGoodbye }) { return nil }
+        let frame = try await readFrame()
+        guard frame.0 == .goodbye else { return frame }
+        closing.withLock { $0.receivedGoodbye = true }
+        await sendEndOfStreamIfDone(writer)
+        return nil
     }
 
     /// Reads and decrypts until a whole frame has arrived.
@@ -422,6 +431,31 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
                 $0.reachedEndOfStream = received.metadata.endOfStream
             }
         }
+    }
+
+    // MARK: Pairing
+
+    func sendPairing(_ message: PairingMessage) async throws {
+        try checkOpenForSending()
+        let writer = try await opening.valueUnlessCancelled.writer
+        try await writer.send(WireProtocol.frame(.pairing, try WireProtocol.makeEncoder().encode(message)))
+    }
+
+    /// Waits for the next pairing frame.
+    ///
+    /// - Throws: The reason if the other side refused to pair, ``PairingError/stopped`` if it said
+    ///   goodbye, or ``PairingError/notPaired`` if it sent a message instead.
+    func receivePairing() async throws -> PairingMessage {
+        let writer = try await opening.valueUnlessCancelled.writer
+        guard let (type, value) = try await readFrameUntilGoodbye(writer) else { throw PairingError.stopped }
+        switch type {
+        case .pairing: break
+        case .header, .chunk: throw PairingError.notPaired
+        default: throw ProtocolError.malformedFrame
+        }
+        guard let message = try? JSONDecoder().decode(PairingMessage.self, from: value) else { throw ProtocolError.malformedFrame }
+        if case .refused(let refusal) = message { throw refusal.error }
+        return message
     }
 
     /// The messages that arrive on this connection, ending when the other side says goodbye.

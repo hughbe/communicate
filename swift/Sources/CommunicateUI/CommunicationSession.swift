@@ -15,6 +15,9 @@ import Observation
 ///         .task { session.startBrowsing() }
 /// }
 /// ```
+///
+/// Give the session ``trustedDevices`` to connect only to devices that the user has paired. Then add
+/// ``SwiftUICore/View/pairing(for:)`` to a view, which shows the codes and asks for them.
 @Observable
 @MainActor
 public final class CommunicationSession {
@@ -40,7 +43,8 @@ public final class CommunicationSession {
 
     /// The communicators found on the local network while browsing.
     public private(set) var peers: [Peer] = []
-    /// The open connections, both those this device made and those it accepted.
+    /// The open connections, both those this device made and those it accepted. If the session
+    /// has ``trustedDevices``, a connection appears once its device has paired.
     public private(set) var connections: [Connection] = []
     /// Every message sent or received, oldest first.
     public private(set) var log: [Entry] = []
@@ -50,6 +54,13 @@ public final class CommunicationSession {
     public private(set) var transfers: [Connection.ID: Connection.Transfer] = [:]
     /// The most recent error, for showing to the user.
     public var lastError: String?
+
+    /// The devices that can connect without a code, or `nil` if the session connects to any device.
+    public let trustedDevices: TrustedDevices?
+    /// Shows codes to devices that connect to this one. `nil` without ``trustedDevices``.
+    public let pairingHost: PairingHost?
+    /// Asks for the codes of devices that this one connects to.
+    public let pairingPrompt = PairingPrompt()
 
     /// Whether the session is publishing this device for others to connect to.
     public var isHosting: Bool { hostingTask != nil }
@@ -71,11 +82,16 @@ public final class CommunicationSession {
     ///   - name: The name other devices see. Defaults to this computer's network name.
     ///   - identity: The key that proves who this device is. The default is a new one, which
     ///     other devices can't recognize after the app quits.
+    ///   - trustedDevices: The devices that can connect without a code. If it is `nil`, the session
+    ///     connects to any device and never pairs. Both devices must do the same.
     public init(
         serviceType: ServiceType,
         name: String = Communicator.defaultName,
-        identity: DeviceIdentity = DeviceIdentity()
+        identity: DeviceIdentity = DeviceIdentity(),
+        trustedDevices: TrustedDevices? = nil
     ) {
+        self.trustedDevices = trustedDevices
+        pairingHost = trustedDevices.map { PairingHost(trustedDevices: $0) }
         communicator = Communicator(serviceType: serviceType, name: name, identity: identity)
     }
 
@@ -152,7 +168,7 @@ public final class CommunicationSession {
     @discardableResult
     public func connect(to peer: Peer) -> Connection {
         let connection = communicator.connect(to: peer)
-        connectionTasks[connection.id] = Task { await run(connection) }
+        connectionTasks[connection.id] = Task { await run(connection, isIncoming: false) }
         return connection
     }
 
@@ -191,7 +207,7 @@ public final class CommunicationSession {
     /// Runs a connection that another device made. It gets a task of its own so that
     /// ``disconnect(_:)`` can end it.
     private func accept(_ connection: Connection) async {
-        let task = Task { await run(connection) }
+        let task = Task { await run(connection, isIncoming: true) }
         connectionTasks[connection.id] = task
         await withTaskCancellationHandler {
             await task.value
@@ -200,15 +216,23 @@ public final class CommunicationSession {
         }
     }
 
-    /// Receives messages on a connection until it ends.
-    private func run(_ connection: Connection) async {
-        connections.append(connection)
+    /// Pairs if the session needs to, then receives messages on a connection until it ends.
+    private func run(_ connection: Connection, isIncoming: Bool) async {
         defer {
             connections.removeAll { $0 == connection }
             transfers[connection.id] = nil
             connectionTasks[connection.id] = nil
         }
         do {
+            if let trustedDevices, let pairingHost {
+                if isIncoming {
+                    // The other device tells its user why pairing failed.
+                    guard (try? await pairingHost.admit(connection)) != nil else { return }
+                } else {
+                    try await pairingPrompt.pair(connection, using: trustedDevices)
+                }
+            }
+            connections.append(connection)
             while let message = try await connection.receive(progress: { [weak self] transfer in
                 Task { @MainActor in self?.transfers[connection.id] = transfer }
             }) {
@@ -217,6 +241,8 @@ public final class CommunicationSession {
             }
             // The other side said goodbye. Say goodbye too, and let what this side sent arrive.
             await connection.finish()
+        } catch is CancellationError {
+            // The user cancelled pairing.
         } catch {
             if !Task.isCancelled { lastError = error.localizedDescription }
         }

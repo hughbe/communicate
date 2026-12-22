@@ -326,7 +326,7 @@ class Noise:
 def handshake(initiator, responder, payloads, kem_seed, kem_message):
     """Runs Noise_XXhfs_P256+MLKEM768_AESGCM_SHA256 and returns its messages, hash and record keys."""
     (s_i, e_i), (s_r, e_r) = initiator, responder
-    state = Noise(b"Noise_XXhfs_P256+MLKEM768_AESGCM_SHA256", b"communicate 3")
+    state = Noise(b"Noise_XXhfs_P256+MLKEM768_AESGCM_SHA256", b"communicate 1")
 
     first = encode(multiply(e_i, G))
     state.mix_hash(first)
@@ -412,7 +412,7 @@ def main():
     for count, value in enumerate(frames):
         sealed = aes_gcm(send_key, nonce(count), value, b"")
         records.append(len(sealed).to_bytes(2, "big") + sealed)
-    hello = frame(1, b'{"protocolName":"communicate","version":3}')
+    hello = frame(1, b'{"protocolName":"communicate","version":1}')
 
     vectors = {
         "handshake": {

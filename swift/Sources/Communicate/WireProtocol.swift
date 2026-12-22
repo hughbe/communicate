@@ -2,7 +2,7 @@ import Foundation
 import Network
 import UniformTypeIdentifiers
 
-/// The Communicate protocol, version 3.
+/// The Communicate protocol, version 1.
 ///
 /// <doc:Protocol> is the full specification, with byte diagrams and a worked example. This
 /// type implements the frames. You only need it to write tests or to inspect frames, because
@@ -22,6 +22,8 @@ import UniformTypeIdentifiers
 ///   the message's ID, content type, name, metadata and content length.
 /// - ``FrameType/chunk``: carries part of a message's content. Its value is the message
 ///   ID as a big-endian `UInt32` followed by up to ``chunkSize`` bytes.
+/// - ``FrameType/pairing``: carries one step of pairing, as JSON. Only sent by apps that use
+///   ``PairingHost``, before any message.
 /// - ``FrameType/goodbye``: has no value. The sender has nothing more to send and ends its
 ///   TCP stream after it.
 ///
@@ -30,7 +32,7 @@ import UniformTypeIdentifiers
 public enum WireProtocol {
     /// The protocol version this library speaks. A connection to a device that sends a
     /// different version fails with ``ProtocolError/unsupportedVersion(_:)``.
-    public static let version = 3
+    public static let version = 1
 
     /// The largest number of content bytes in one chunk frame.
     public static let chunkSize = 256 * 1024
@@ -40,6 +42,9 @@ public enum WireProtocol {
 
     /// The largest chunk frame value a receiver accepts, including the message ID.
     public static let maximumChunkFrameSize = (16 << 20) + 4
+
+    /// The largest pairing frame value a receiver accepts.
+    public static let maximumPairingSize = 4096
 
     /// The largest hello or handshake frame value a receiver accepts.
     public static let maximumHandshakeSize = 65_535
@@ -68,6 +73,8 @@ public enum WireProtocol {
         case goodbye = 4
         /// Carries a handshake message.
         case handshake = 5
+        /// Carries one step of pairing.
+        case pairing = 6
     }
 
     static func makeEncoder() -> JSONEncoder {
@@ -119,6 +126,7 @@ public enum WireProtocol {
             case .hello, .handshake: maximumHandshakeSize
             case .header, .goodbye: maximumHeaderSize
             case .chunk: maximumChunkFrameSize
+            case .pairing: maximumPairingSize
             }
             guard length <= limit else { throw .messageTooLarge }
         }
@@ -254,7 +262,7 @@ public struct MessageAssembler: Sendable {
         switch type {
         case .hello:
             throw .unexpectedHello
-        case .goodbye, .handshake:
+        case .goodbye, .handshake, .pairing:
             throw .malformedFrame
         case .header:
             guard value.count <= WireProtocol.maximumHeaderSize,
@@ -333,6 +341,9 @@ public enum ProtocolError: Error, Sendable, Equatable, LocalizedError {
     case chunkWithoutHeader(UInt32)
     /// The other side's stream ended before it said goodbye.
     case endedWithoutGoodbye
+    /// The other side asked to pair when this side was waiting for messages. One app uses
+    /// ``PairingHost`` or ``Connection/pair(using:code:)`` and the other doesn't.
+    case unexpectedPairing
     /// Something that arrived could not be decrypted. It was changed on the way, or it was
     /// encrypted with other keys.
     case decryptionFailed
@@ -351,6 +362,7 @@ public enum ProtocolError: Error, Sendable, Equatable, LocalizedError {
         case .duplicateMessageID(let id): "The other device reused message number \(id) before finishing it."
         case .chunkWithoutHeader(let id): "The other device sent content for message \(id) before starting it."
         case .endedWithoutGoodbye: "The connection ended without the other device saying goodbye."
+        case .unexpectedPairing: "The other device asked to pair, but this device wasn’t expecting it."
         case .decryptionFailed: "The connection was closed because something changed the encrypted data on its way here."
         case .handshakeTimedOut: "The other device didn’t answer in time."
         }

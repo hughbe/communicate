@@ -129,59 +129,62 @@ while let message = try await connection.receive(progress: { transfer in
 }
 ```
 
-### Check whose device you reached
+### Pair devices
 
 Every connection is encrypted, and nobody on the network can read or change what you send. The
 library can't know whether the device at the other end is the one you meant, though. Any device
-can advertise any name.
+can advertise any name, and any device can connect to yours.
 
-Each device has a ``DeviceIdentity``, and each connection proves the ``PublicIdentity`` of the
-device at the other end. Keep your app's identity in the keychain, so other devices can
-recognize it the next time it runs:
+Pairing solves this. The first time two devices connect, one shows a six-digit code and the user
+types it on the other. The devices then trust each other, and either one can connect to the other
+without a code.
+
+Keep your app's ``DeviceIdentity`` in the keychain, so that other devices can recognize it the next
+time it runs, and make one list of ``TrustedDevices``:
 
 ```swift
 let communicator = Communicator(
     serviceType: "chat",
     identity: try DeviceIdentity.stored(in: "com.example.chat")
 )
+let trustedDevices = TrustedDevices()
+```
+
+The device that accepts connections shows the code. Call ``PairingHost/admit(_:)`` first in your
+handler, and show the code of each of the host's ``PairingHost/requests``:
+
+```swift
+let pairing = PairingHost(trustedDevices: trustedDevices)
+try await communicator.publish { connection in
+    let device = try await pairing.admit(connection)
+    for try await message in connection.messages {
+        print(device.name, message.text ?? "")
+    }
+}
+```
+
+The device that connects asks for the code. Call ``Connection/pair(using:code:)`` before you send
+anything. It calls your closure only when a code is needed, and again if the code was wrong:
+
+```swift
 let connection = communicator.connect(to: laptop)
-let device = try await connection.opened()
-if trustedDevices.contains(device.identity) {
-    try await connection.send(.text("Something private"))
+try await connection.pair(using: trustedDevices) { request in
+    try await askUser("Enter the code shown on \(request.device.displayName)")
 }
+try await connection.send(.text("Something private"))
 ```
 
-The first time two devices meet, neither has a saved identity to compare. Show a short random
-code on one device, ask the user to type it on the other, and check it with a ``CodeExchange``.
-On the device where the user typed the code:
+Both apps have to pair. If only one does, its connections fail with an error.
 
-```swift
-let exchange = try await connection.codeExchange(code: typedCode, role: .typesCode)
-try await connection.send(.data(exchange.share))
-guard let share = try await connection.receive() else { return }
-let proof = try exchange.proof(for: share.content)
-try await connection.send(.data(proof.value))
-if let reply = try await connection.receive(), proof.matches(reply.content) {
-    trustedDevices.insert(try await connection.opened().identity)
-}
-```
+The host limits how many codes can be guessed. A device gets three tries for each code, and after
+ten wrong codes in ten minutes no new device can pair for a while. Devices that you trust can still
+connect.
 
-On the device that shows the code:
+Show the user ``TrustedDevices/all`` and let them remove devices. Removing one doesn't close a
+connection that is already open.
 
-```swift
-guard let share = try await connection.receive() else { return }
-attemptsLeft -= 1
-let exchange = try await connection.codeExchange(code: shownCode, role: .showsCode)
-let proof = try exchange.proof(for: share.content)
-try await connection.send(.data(exchange.share))
-if let reply = try await connection.receive(), proof.matches(reply.content) {
-    try await connection.send(.data(proof.value))
-    trustedDevices.insert(try await connection.opened().identity)
-}
-```
-
-Allow only a few attempts for each code, and limit how many codes can be tried in total.
-Otherwise a program on the network could reconnect and guess until it finds one.
+With SwiftUI you don't have to build the screens. `CommunicateUI` has a `PairingPrompt` that you can
+use in place of the closure, and the view modifiers `pairingPrompt(_:)` and `pairingRequests(_:)`.
 
 ### Close the connection
 
@@ -227,15 +230,17 @@ The `CommunicateUI` library has a `CommunicationSession` class that keeps the pe
 connections and message log as observable state, and views such as `PeerList` that show it:
 
 ```swift
+import Communicate
 import CommunicateUI
 
 struct ContentView: View {
-    @State private var session = CommunicationSession(serviceType: "chat")
+    @State private var session = CommunicationSession(serviceType: "chat", trustedDevices: TrustedDevices())
 
     var body: some View {
         NavigationStack {
             PeerList(session: session)
         }
+        .pairing(for: session)
         .task {
             session.startHosting()
             session.startBrowsing()
@@ -243,5 +248,8 @@ struct ContentView: View {
     }
 }
 ```
+
+With `trustedDevices`, the session pairs every connection, and `pairing(for:)` shows the codes. Leave
+both out if your app doesn't need pairing.
 
 The `CommunicateDemo` target in the package is a complete Mac app built this way.

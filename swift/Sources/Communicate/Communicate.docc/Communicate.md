@@ -36,8 +36,8 @@ for try await peers in communicator.peers() {
 ```
 
 Every connection is encrypted, with keys that combine an elliptic curve and the post-quantum
-method ML-KEM. Before you send anything private, check whose device you reached, as
-<doc:GettingStarted> describes.
+method ML-KEM. Before you send anything private, pair the devices with a code that the user types,
+as <doc:GettingStarted> describes.
 
 The `CommunicateUI` library builds on this with an observable session object and SwiftUI views.
 
@@ -61,7 +61,17 @@ Devices running the .NET library from the repository's `dotnet` folder use the s
 - ``Communicator/publish(advertise:txtRecord:port:onStateChange:handler:)``
 - ``Communicator/ListenerState``
 
-### Recognizing devices
+### Pairing
+
+- ``PairingHost``
+- ``Connection/pair(using:code:)``
+- ``CodeRequest``
+- ``TrustedDevices``
+- ``TrustedDevice``
+- ``PairingError``
+- ``Pairing``
+
+### Identities and codes
 
 - ``DeviceIdentity``
 - ``PublicIdentity``
