@@ -187,6 +187,5 @@ implementations work together. It needs a Mac with both Xcode and the .NET SDK.
 ## What has not been tested
 
 The Bonjour code in `src/Communicate/Discovery` calls Windows APIs, so it has only been
-compiled, not run. .NET's own ML-KEM has not been tested either, because .NET doesn't have it on
-the Mac where the tests were run. The tests used BouncyCastle's. They also check .NET's own on
-computers that have it. Everything else runs in the tests above.
+compiled, not run. Everything else runs in the tests above. GitHub
+runs them on Windows and Linux with .NET's own ML-KEM, and they also check BouncyCastle's.
