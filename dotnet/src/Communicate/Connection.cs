@@ -105,7 +105,7 @@ public sealed class Connection : IAsyncDisposable
         var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
         try
         {
-            await socket.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
+            await socket.ConnectAsync(host, port, cancellationToken).ReportCancellationAsync(cancellationToken).ConfigureAwait(false);
             return await OpenAsync(socket, isInitiator: true, localName ?? Communicator.DefaultName, identity ?? new DeviceIdentity(), maximumMessageSize, cancellationToken).ConfigureAwait(false);
         }
         catch
@@ -133,7 +133,7 @@ public sealed class Connection : IAsyncDisposable
         var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
         try
         {
-            await socket.ConnectAsync(addresses.ToArray(), port, cancellationToken).ConfigureAwait(false);
+            await socket.ConnectAsync(addresses.ToArray(), port, cancellationToken).ReportCancellationAsync(cancellationToken).ConfigureAwait(false);
             return await OpenAsync(socket, isInitiator: true, localName ?? Communicator.DefaultName, identity ?? new DeviceIdentity(), maximumMessageSize, cancellationToken).ConfigureAwait(false);
         }
         catch
@@ -181,19 +181,19 @@ public sealed class Connection : IAsyncDisposable
         var introduction = JsonSerializer.SerializeToUtf8Bytes(new Introduction(LocalName), ProtocolJsonContext.Default.Introduction);
         var hello = WireProtocol.EncodeFrame(FrameType.Hello, WireProtocol.EncodeHello(new Hello()));
         byte[] opening = isInitiator ? [.. hello, .. WireProtocol.EncodeFrame(FrameType.Handshake, handshake.WriteFirst())] : hello;
-        await stream.WriteAsync(opening, cancellationToken).ConfigureAwait(false);
+        await stream.WriteAsync(opening, cancellationToken).ReportCancellationAsync(cancellationToken).ConfigureAwait(false);
         WireProtocol.CheckHello(await ReadPlainFrameAsync(FrameType.Hello, ProtocolError.MissingHello, cancellationToken).ConfigureAwait(false));
 
         byte[] remoteIntroduction;
         if (isInitiator)
         {
             remoteIntroduction = handshake.ReadSecond(await ReadHandshakeAsync().ConfigureAwait(false));
-            await stream.WriteAsync(WireProtocol.EncodeFrame(FrameType.Handshake, handshake.WriteThird(introduction)), cancellationToken).ConfigureAwait(false);
+            await stream.WriteAsync(WireProtocol.EncodeFrame(FrameType.Handshake, handshake.WriteThird(introduction)), cancellationToken).ReportCancellationAsync(cancellationToken).ConfigureAwait(false);
         }
         else
         {
             handshake.ReadFirst(await ReadHandshakeAsync().ConfigureAwait(false));
-            await stream.WriteAsync(WireProtocol.EncodeFrame(FrameType.Handshake, handshake.WriteSecond(introduction)), cancellationToken).ConfigureAwait(false);
+            await stream.WriteAsync(WireProtocol.EncodeFrame(FrameType.Handshake, handshake.WriteSecond(introduction)), cancellationToken).ReportCancellationAsync(cancellationToken).ConfigureAwait(false);
             remoteIntroduction = handshake.ReadThird(await ReadHandshakeAsync().ConfigureAwait(false));
         }
 
@@ -366,7 +366,7 @@ public sealed class Connection : IAsyncDisposable
         try
         {
             var count = EncryptFrame(type, value.Span, records);
-            await stream.WriteAsync(records.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+            await stream.WriteAsync(records.AsMemory(0, count), cancellationToken).ReportCancellationAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -521,7 +521,7 @@ public sealed class Connection : IAsyncDisposable
     {
         try
         {
-            await reader.ReadExactlyAsync(buffer, cancellationToken).ConfigureAwait(false);
+            await reader.ReadExactlyAsync(buffer, cancellationToken).ReportCancellationAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (EndOfStreamException)
         {

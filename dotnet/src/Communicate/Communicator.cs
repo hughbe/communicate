@@ -114,7 +114,7 @@ public sealed class Communicator(ServiceType serviceType, string? name = null, D
         {
             while (true)
             {
-                var socket = await listener.AcceptSocketAsync(cancellationToken).ConfigureAwait(false);
+                var socket = await listener.AcceptSocketAsync(cancellationToken).ReportCancellationAsync(cancellationToken).ConfigureAwait(false);
                 handlers.RemoveAll(task => task.IsCompleted);
                 handlers.Add(HandleAsync(socket, handler, cancellationToken));
             }
