@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Synchronization
 import Testing
 @testable import Communicate
 @testable import CommunicateUI
@@ -108,6 +109,38 @@ struct RobustnessTests {
 }
 
 /// Runs two sessions against each other over Bonjour on this machine.
+@Suite("Abandoned connections", .timeLimit(.minutes(1)))
+struct AbandonedConnectionTests {
+    /// Without the wait in `sendFirst`, about one in ten of these sends never returns, and on
+    /// macOS 26 the Network framework may stop the app.
+    @Test("A connection that is given up before it starts doesn't get stuck")
+    func cancelledBeforeStarting() async throws {
+        var stuck = 0
+        for _ in 0..<300 {
+            // Nothing answers at this address, so the send can end only by being cancelled.
+            let channel = NetworkConnection(to: .hostPort(host: "127.0.0.2", port: 9)) { TCP() }
+            let (ended, continuation) = AsyncStream.makeStream(of: Bool.self)
+            let sending = Task {
+                try? await channel.sendFirst(Data([1]))
+                continuation.yield(true)
+            }
+            sending.cancel()
+            let limit = Task {
+                try await Task.sleep(for: .seconds(1))
+                continuation.yield(false)
+            }
+            for await returned in ended {
+                if !returned { stuck += 1 }
+                break
+            }
+            limit.cancel()
+            // A few are enough to know, and each one takes a second.
+            if stuck == 3 { break }
+        }
+        #expect(stuck == 0)
+    }
+}
+
 @MainActor
 @Suite("Session", .serialized, .timeLimit(.minutes(1)))
 struct SessionTests {
