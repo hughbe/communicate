@@ -33,6 +33,10 @@ connection counts as open. ``SwiftUICore/View/pairing(for:)`` shows the code on 
 connected to, and asks for it on the other. An app that doesn't use a session can pair with
 ``PairingPrompt`` and ``SwiftUICore/View/pairingRequests(_:)``.
 
+If a connection that this device made drops, the session makes it again without asking the user
+anything. Show ``CommunicationSession/reconnections`` while that happens, and
+``CommunicationSession/events`` to tell the user when devices connect and disconnect.
+
 ## Topics
 
 ### Session

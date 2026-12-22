@@ -38,6 +38,7 @@ for try await peers in communicator.peers() {
   so a recording made today can't be read later by breaking only one of them.
 - Pairing with a six-digit code that the user types once. After that either device can connect to the
   other without one. `CommunicateUI` has the screens.
+- Automatic reconnecting when a connection drops, to the same device and without a new code.
 - Large messages are sent in 256 KiB chunks. The receiver can report progress, and messages
   sent from several tasks at once are interleaved so a short one doesn't wait behind a file.
 - Built on the async Network framework APIs, with Swift 6 strict concurrency.
@@ -85,7 +86,7 @@ The Swift package has DocC documentation. In Xcode, choose Product > Build Docum
 articles are also readable on GitHub:
 
 - [Getting started](swift/Sources/Communicate/Communicate.docc/GettingStarted.md) covers setup,
-  publishing, browsing, sending, receiving, pairing and the SwiftUI views.
+  publishing, browsing, sending, receiving, pairing, reconnecting and the SwiftUI views.
 - [Protocol](swift/Sources/Communicate/Communicate.docc/Protocol.md) is the specification of the
   bytes on the wire, with diagrams and a worked example. Read it if you want to write a
   Communicate implementation for another platform.
@@ -111,6 +112,10 @@ On an iPhone or iPad:
 2. Run it on the device, and allow it to find devices on your local network when it asks.
 3. Turn on **Visible to Others** on one device. Choose that device in the list on the other one, then
    type the code that the first device shows.
+
+The conversation shows when devices connect and disconnect. If the connection drops, the device that
+made it tries to connect again for a few minutes. That doesn't work if you quit the Mac version and
+start it again, because it then has a new identity.
 
 To connect to a device that isn't in the list, click **+** and enter its address and port. The .NET
 sample needs this on a Mac or Linux, where it can't advertise itself. The

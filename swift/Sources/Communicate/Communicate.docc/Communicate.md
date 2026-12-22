@@ -71,6 +71,13 @@ Devices running the .NET library from the repository's `dotnet` folder use the s
 - ``PairingError``
 - ``Pairing``
 
+### Connecting again
+
+- ``Connection/reconnect(using:policy:onAttempt:)``
+- ``Connection/isDrop(_:)``
+- ``ReconnectionPolicy``
+- ``ReconnectionError``
+
 ### Identities and codes
 
 - ``DeviceIdentity``

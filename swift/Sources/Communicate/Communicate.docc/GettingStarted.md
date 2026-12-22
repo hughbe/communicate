@@ -213,6 +213,43 @@ A connection that is dropped without closing ends the other side's loop with
 ``ProtocolError/endedWithoutGoodbye``. If the other device leaves the network without closing the
 connection, receiving fails after about 25 seconds.
 
+### Connect again after a drop
+
+A connection drops when a device leaves the network, goes to sleep or quits the app. iOS also drops an
+app's connections when it suspends the app, for example a while after the user locks the phone. The
+device that made the connection can make it again with
+``Connection/reconnect(using:policy:onAttempt:)``:
+
+```swift
+var connection = communicator.connect(to: peer)
+try await connection.pair(using: trustedDevices, code: askUser)
+while true {
+    do {
+        for try await message in connection.messages { show(message) }
+        break  // The other device said goodbye.
+    } catch where Connection.isDrop(error) {
+        connection = try await connection.reconnect(using: trustedDevices)
+    }
+}
+```
+
+It tries at once, then waits 1, 2, 4, 8 and at most 15 seconds between tries. After 12 tries it
+throws the last error. Pass a ``ReconnectionPolicy`` to change that, and cancel the task to stop
+sooner.
+
+The new connection is always to the same device, and the user is never asked for a code. If another
+device answers, or one of the two devices no longer trusts the other, it throws a
+``ReconnectionError``. Pass `nil` as `trustedDevices` if your app doesn't pair. Give the communicator
+of the device that is connected to a ``DeviceIdentity`` that you save, because a device with a new
+identity counts as a different one.
+
+Messages aren't sent again. One that you sent just before the drop may not have arrived, even though
+`send` returned. If that matters to your app, have the other device confirm what it received.
+
+A device that accepts connections has nothing to do, apart from expecting the same device to connect
+again. That can happen before it notices the drop, so it may briefly have two connections to one
+device. Compare ``Connection/RemoteDevice/identity`` and close the older one.
+
 ### Limit the size of messages
 
 A message is held in memory until all of it has arrived. If your app accepts connections from
@@ -255,6 +292,11 @@ both out if your app doesn't need pairing.
 While the session waits for a device to answer or for the user to type its code, the connection is in
 `pendingConnections`. Call `disconnect(_:)` to cancel it. To reach a device that Bonjour can't find,
 call `connect(host:port:)`.
+
+When a connection that this device made drops, the session connects again by itself. Until it
+succeeds or gives up, the device is in `reconnections`, and `cancel(_:)` stops it. Set
+`reconnectionPolicy` to `nil` to turn this off. `events` records when devices connected,
+disconnected and dropped, so that your app can tell the user.
 
 The `CommunicateDemo` target in the package is a complete app built this way. It runs on a Mac with
 `swift run CommunicateDemo`, and on an iPhone or iPad from `swift/Demo/CommunicateDemo.xcodeproj`.

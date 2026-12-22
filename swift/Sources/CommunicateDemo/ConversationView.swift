@@ -35,25 +35,24 @@ struct ConversationView: View {
 
     private var title: String {
         switch session.connections.count {
-        case 0: "Not Connected"
+        case 0: session.reconnections.isEmpty ? "Not Connected" : "Reconnecting…"
         case 1: session.connections[0].peer?.displayName ?? "Connected"
         case let count: "\(count) Connected"
         }
     }
 
+    /// The messages and events, oldest first.
+    private var rows: [Row] {
+        (session.log.map(Row.message) + session.events.map(Row.event)).sorted { $0.date < $1.date }
+    }
+
     private var messages: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
-                ForEach(session.log) { entry in
-                    HStack {
-                        if entry.direction == .sent { Spacer(minLength: 60) }
-                        MessageContentView(message: entry.message)
-                            .padding(10)
-                            .background(
-                                entry.direction == .sent ? AnyShapeStyle(.tint.opacity(0.2)) : AnyShapeStyle(.quaternary),
-                                in: .rect(cornerRadius: 12)
-                            )
-                        if entry.direction == .received { Spacer(minLength: 60) }
+                ForEach(rows) { row in
+                    switch row {
+                    case .message(let entry): MessageRow(entry: entry)
+                    case .event(let event): EventRow(event: event)
                     }
                 }
                 ForEach(session.connections) { connection in
@@ -67,11 +66,11 @@ struct ConversationView: View {
         .defaultScrollAnchor(.bottom)
         .scrollDismissesKeyboard(.interactively)
         .overlay {
-            if session.log.isEmpty {
+            if rows.isEmpty {
                 ContentUnavailableView(
                     "No Messages",
                     systemImage: "bubble.left.and.bubble.right",
-                    description: Text(session.connections.isEmpty
+                    description: Text(session.connections.isEmpty && session.reconnections.isEmpty
                                       ? "Connect to a device to send it text, photos and files."
                                       : "Send text, or attach a photo or file.")
                 )
@@ -134,6 +133,67 @@ struct ConversationView: View {
             await session.send(try .file(at: url))
         } catch {
             session.lastError = error.localizedDescription
+        }
+    }
+}
+
+/// A line in the conversation.
+private enum Row: Identifiable {
+    case message(CommunicationSession.Entry)
+    case event(CommunicationSession.Event)
+
+    var id: UUID {
+        switch self {
+        case .message(let entry): entry.id
+        case .event(let event): event.id
+        }
+    }
+
+    var date: Date {
+        switch self {
+        case .message(let entry): entry.date
+        case .event(let event): event.date
+        }
+    }
+}
+
+private struct MessageRow: View {
+    let entry: CommunicationSession.Entry
+
+    var body: some View {
+        HStack {
+            if entry.direction == .sent { Spacer(minLength: 60) }
+            MessageContentView(message: entry.message)
+                .padding(10)
+                .background(
+                    entry.direction == .sent ? AnyShapeStyle(.tint.opacity(0.2)) : AnyShapeStyle(.quaternary),
+                    in: .rect(cornerRadius: 12)
+                )
+            if entry.direction == .received { Spacer(minLength: 60) }
+        }
+    }
+}
+
+/// Says that a device connected or disconnected.
+private struct EventRow: View {
+    let event: CommunicationSession.Event
+
+    var body: some View {
+        Text("\(text) \(Text(event.date, format: .dateTime.hour().minute()))")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+    }
+
+    private var text: String {
+        let name = event.device.displayName
+        return switch event.kind {
+        case .connected: "Connected to \(name)."
+        case .disconnected: "You disconnected from \(name)."
+        case .disconnectedByOtherDevice: "\(name) disconnected."
+        case .dropped: "The connection to \(name) was lost."
+        case .reconnected: "Connected to \(name) again."
         }
     }
 }

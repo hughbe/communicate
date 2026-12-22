@@ -58,6 +58,12 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     /// cancelled or fails. It has one consumer.
     public let stateUpdates: AsyncStream<State>
 
+    /// Why the network can't reach the other device at the moment, each time that happens before the
+    /// connection opens. It has one consumer.
+    let unreachable: AsyncStream<NWError>
+    /// Makes a new connection to the same place, or `nil` if the other device made this one.
+    let redial: (@Sendable () -> Connection)?
+
     private let channel: NetworkConnection<TCP>
     private let opening: Task<Session, any Error>
     private let nextMessageID = Mutex<UInt32>(1)
@@ -102,17 +108,25 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
         identity: DeviceIdentity,
         maximumMessageSize: Int,
         ephemeral: P256.KeyAgreement.PrivateKey = .init(),
-        kem: NoiseKEM = NoiseKEM()
+        kem: NoiseKEM = NoiseKEM(),
+        redial: (@Sendable () -> Connection)? = nil
     ) {
         self.channel = channel
+        self.redial = redial
         let receiving = ReceivingState(ReceiveState(assembler: MessageAssembler(maximumContentLength: maximumMessageSize)))
         self.receiving = receiving
         let (stream, continuation) = AsyncStream.makeStream(of: State.self, bufferingPolicy: .bufferingNewest(8))
         stateUpdates = stream
+        let (unreachable, unreachableContinuation) = AsyncStream.makeStream(of: NWError.self, bufferingPolicy: .bufferingNewest(1))
+        self.unreachable = unreachable
         channel.onStateUpdate { _, state in
             continuation.yield(state)
             switch state {
-            case .cancelled, .failed: continuation.finish()
+            case .waiting(let error):
+                unreachableContinuation.yield(error)
+            case .cancelled, .failed:
+                continuation.finish()
+                unreachableContinuation.finish()
             default: break
             }
         }
@@ -150,7 +164,10 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
             role: .initiator,
             localName: localName,
             identity: identity,
-            maximumMessageSize: maximumMessageSize
+            maximumMessageSize: maximumMessageSize,
+            redial: {
+                Connection(to: endpoint, localName: localName, identity: identity, maximumMessageSize: maximumMessageSize)
+            }
         )
     }
 

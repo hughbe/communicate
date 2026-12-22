@@ -38,7 +38,7 @@ namespace Communicate;
 /// await connection.FinishAsync();
 /// </code>
 /// </remarks>
-public sealed class Connection : IAsyncDisposable
+public sealed partial class Connection : IAsyncDisposable
 {
     private readonly Socket socket;
     private readonly NetworkStream stream;
@@ -102,11 +102,15 @@ public sealed class Connection : IAsyncDisposable
         long maximumMessageSize = MessageAssembler.DefaultMaximumContentLength,
         CancellationToken cancellationToken = default)
     {
+        localName ??= Communicator.DefaultName;
+        identity ??= new DeviceIdentity();
         var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
         try
         {
             await socket.ConnectAsync(host, port, cancellationToken).ReportCancellationAsync(cancellationToken).ConfigureAwait(false);
-            return await OpenAsync(socket, isInitiator: true, localName ?? Communicator.DefaultName, identity ?? new DeviceIdentity(), maximumMessageSize, cancellationToken).ConfigureAwait(false);
+            var connection = await OpenAsync(socket, isInitiator: true, localName, identity, maximumMessageSize, cancellationToken).ConfigureAwait(false);
+            connection.redial = token => ConnectAsync(host, port, localName, identity, maximumMessageSize, token);
+            return connection;
         }
         catch
         {
@@ -130,11 +134,15 @@ public sealed class Connection : IAsyncDisposable
         long maximumMessageSize = MessageAssembler.DefaultMaximumContentLength,
         CancellationToken cancellationToken = default)
     {
+        localName ??= Communicator.DefaultName;
+        identity ??= new DeviceIdentity();
         var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
         try
         {
             await socket.ConnectAsync(addresses.ToArray(), port, cancellationToken).ReportCancellationAsync(cancellationToken).ConfigureAwait(false);
-            return await OpenAsync(socket, isInitiator: true, localName ?? Communicator.DefaultName, identity ?? new DeviceIdentity(), maximumMessageSize, cancellationToken).ConfigureAwait(false);
+            var connection = await OpenAsync(socket, isInitiator: true, localName, identity, maximumMessageSize, cancellationToken).ConfigureAwait(false);
+            connection.redial = token => ConnectAsync(addresses, port, localName, identity, maximumMessageSize, token);
+            return connection;
         }
         catch
         {

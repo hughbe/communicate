@@ -93,15 +93,45 @@ async Task<int> ListenAsync(string[] options)
 
 async Task<int> ConnectAsync(string host, int port)
 {
-    await using var connection = await communicator.ConnectAsync(host, port, quit.Token);
-    await PairAsync(connection);
-    Console.WriteLine($"Connected to {connection.RemoteEndPoint}. Type a message and press Return.");
-    var printing = PrintMessagesAsync(connection, quit.Token);
-    await ChatAsync(() => [connection]);
-    await connection.CloseAsync();
-    await printing;
-    await connection.FinishAsync();
-    return 0;
+    var connection = await communicator.ConnectAsync(host, port, quit.Token);
+    try
+    {
+        await PairAsync(connection);
+        Console.WriteLine($"Connected to {connection.RemoteEndPoint}. Type a message and press Return.");
+        var receiving = ReceiveAsync();
+        await ChatAsync(() => [connection]);
+        await connection.CloseAsync();
+        await receiving;
+        await connection.FinishAsync();
+        return 0;
+    }
+    finally
+    {
+        await connection.DisposeAsync();
+    }
+
+    // Prints messages, and connects again each time the connection drops.
+    async Task ReceiveAsync()
+    {
+        while (await PrintMessagesAsync(connection, quit.Token))
+        {
+            try
+            {
+                var dropped = connection;
+                connection = await dropped.ReconnectAsync(
+                    pairs ? trustedDevices : null,
+                    onAttempt: attempt => Console.WriteLine($"Connecting again, try {attempt}."),
+                    cancellationToken: quit.Token);
+                await dropped.DisposeAsync();
+                Console.WriteLine($"Connected to {connection} again.");
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                Console.WriteLine(exception.Message);
+                return;
+            }
+        }
+    }
 }
 
 async Task<int> BrowseAsync()
@@ -207,8 +237,9 @@ PublishOptions PublishOptions(string[] options) => new()
     },
 };
 
-// Prints each message that arrives until the other side says goodbye.
-static async Task PrintMessagesAsync(Connection connection, CancellationToken cancellationToken)
+// Prints each message that arrives until the other side says goodbye. Returns whether the
+// connection dropped instead.
+static async Task<bool> PrintMessagesAsync(Connection connection, CancellationToken cancellationToken)
 {
     try
     {
@@ -220,10 +251,12 @@ static async Task PrintMessagesAsync(Connection connection, CancellationToken ca
                 : $"{connection}: {message.ContentType} {message.Content.Length} bytes {message.Name}{metadata}");
         }
         Console.WriteLine($"{connection} said goodbye.");
+        return false;
     }
     catch (Exception exception) when (exception is not OperationCanceledException)
     {
         Console.WriteLine($"{connection}: {exception.Message}");
+        return Connection.IsDrop(exception);
     }
 }
 
