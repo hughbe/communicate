@@ -1,86 +1,75 @@
 using System.Diagnostics;
+using System.Net.Sockets;
 using static Communicate.Tests.TestSupport;
 
 namespace Communicate.Tests;
 
 /// <summary>
-/// Cancels operations at the moment they start to wait for the network. On Windows .NET then
-/// sometimes reports that the operation was aborted, and not that it was cancelled.
+/// On Windows, an operation that is cancelled at the moment it starts to wait for the network is
+/// sometimes reported as aborted, and not as cancelled.
 /// </summary>
 public class CancellationTests
 {
-    /// <summary>How long each test keeps trying. The right moment lasts for a few microseconds.</summary>
-    private static readonly TimeSpan Duration = TimeSpan.FromSeconds(4);
-
+    /// <summary>Cancels a little later each time, because the right moment lasts for a few microseconds.</summary>
     [Fact]
-    public Task Publishing_that_is_cancelled_as_it_starts_to_listen_says_so() => RepeatAsync(async (race, token) =>
+    public async Task Publishing_that_is_cancelled_as_it_starts_to_listen_says_so()
     {
         var communicator = new Communicator("test", "Host");
-        await communicator.PublishAsync(EchoAsync, new PublishOptions { Advertise = false, Listening = _ => race.Start() }, token);
-    });
-
-    [Fact]
-    public async Task Receiving_that_is_cancelled_as_it_starts_says_so()
-    {
-        var (port, stop, _) = await StartServerAsync(EchoAsync);
-        await RepeatAsync(async (race, token) =>
-        {
-            await using var connection = await Connection.ConnectAsync("127.0.0.1", port, cancellationToken: CancellationToken.None);
-            race.Start();
-            await connection.ReceiveAsync(cancellationToken: token);
-        });
-        await stop.CancelAsync();
-    }
-
-    [Fact]
-    public async Task Connecting_that_is_cancelled_says_so()
-    {
-        var (port, stop, _) = await StartServerAsync(EchoAsync);
-        await RepeatAsync(async (race, token) =>
-        {
-            race.Start();
-            // It can also finish before it is cancelled.
-            await using var connection = await Connection.ConnectAsync("127.0.0.1", port, cancellationToken: token);
-            token.WaitHandle.WaitOne();
-            token.ThrowIfCancellationRequested();
-        });
-        await stop.CancelAsync();
-    }
-
-    /// <summary>Runs an operation again and again, each time cancelling it a little later after it starts.</summary>
-    private static async Task RepeatAsync(Func<Race, CancellationToken, Task> operation)
-    {
         var watch = Stopwatch.StartNew();
-        for (var round = 0; watch.Elapsed < Duration; round++)
+        for (var round = 0; watch.Elapsed < TimeSpan.FromSeconds(4); round++)
         {
             using var stop = new CancellationTokenSource();
-            using var race = new Race(stop, spins: round % 200 * 5);
-            var exception = await Record.ExceptionAsync(() => operation(race, stop.Token).WaitAsync(TimeSpan.FromSeconds(20)));
-            await race.Finished;
+            using var listening = new ManualResetEventSlim();
+            var spins = round % 200 * 5;
+            var cancelling = Task.Factory.StartNew(
+                () =>
+                {
+                    listening.Wait();
+                    Thread.SpinWait(spins);
+                    stop.Cancel();
+                },
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+
+            var options = new PublishOptions { Advertise = false, Listening = _ => listening.Set() };
+            var exception = await Record.ExceptionAsync(() => communicator.PublishAsync(EchoAsync, options, stop.Token).WaitAsync(TimeSpan.FromSeconds(20)));
+            await cancelling;
             Assert.True(exception is OperationCanceledException, $"Round {round}: {exception?.ToString() ?? "no exception"}");
         }
     }
 
-    /// <summary>Cancels a token from another thread, a set time after it is told to start.</summary>
-    private sealed class Race : IDisposable
+    [Theory]
+    [InlineData(SocketError.OperationAborted, true, true)]
+    [InlineData(SocketError.OperationAborted, false, false)]
+    [InlineData(SocketError.ConnectionReset, true, false)]
+    public async Task Only_operations_that_were_cancelled_are_reported_as_cancelled(SocketError error, bool cancelled, bool reported)
     {
-        private readonly ManualResetEventSlim started = new();
-
-        public Race(CancellationTokenSource stop, int spins) => Finished = Task.Factory.StartNew(
-            () =>
+        using var stop = new CancellationTokenSource();
+        if (cancelled)
+        {
+            await stop.CancelAsync();
+        }
+        // Sockets throw the first of these, and streams the second.
+        var aborted = new SocketException((int)error);
+        foreach (var exception in new Exception[] { aborted, new IOException("Aborted", aborted) })
+        {
+            Exception?[] thrown =
+            [
+                await Record.ExceptionAsync(async () => await ValueTask.FromException(exception).ReportCancellationAsync(stop.Token)),
+                await Record.ExceptionAsync(async () => await ValueTask.FromException<int>(exception).ReportCancellationAsync(stop.Token)),
+            ];
+            Assert.All(thrown, actual =>
             {
-                started.Wait();
-                Thread.SpinWait(spins);
-                stop.Cancel();
-            },
-            CancellationToken.None,
-            TaskCreationOptions.LongRunning,
-            TaskScheduler.Default);
-
-        public Task Finished { get; }
-
-        public void Start() => started.Set();
-
-        public void Dispose() => started.Dispose();
+                if (reported)
+                {
+                    Assert.Equal(stop.Token, Assert.IsType<OperationCanceledException>(actual).CancellationToken);
+                }
+                else
+                {
+                    Assert.Same(exception, actual);
+                }
+            });
+        }
     }
 }
