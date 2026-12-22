@@ -74,6 +74,8 @@ public sealed class MessageAssembler
                 }
             case FrameType.Hello:
                 throw new ProtocolException(ProtocolError.UnexpectedHello);
+            case FrameType.Pairing:
+                throw new ProtocolException(ProtocolError.UnexpectedPairing);
             default:
                 throw new ProtocolException(ProtocolError.MalformedFrame);
         }

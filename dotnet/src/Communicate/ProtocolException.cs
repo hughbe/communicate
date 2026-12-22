@@ -27,6 +27,11 @@ public enum ProtocolError
     DecryptionFailed,
     /// <summary>The other side didn't finish the handshake in time.</summary>
     HandshakeTimedOut,
+    /// <summary>
+    /// The other side asked to pair when this side was waiting for messages. One app uses
+    /// <see cref="PairingHost"/> or <see cref="Connection.PairAsync"/> and the other doesn't.
+    /// </summary>
+    UnexpectedPairing,
 }
 
 /// <summary>
@@ -65,6 +70,7 @@ public sealed class ProtocolException : Exception
         ProtocolError.EndedWithoutGoodbye => "The connection ended without the other device saying goodbye.",
         ProtocolError.DecryptionFailed => "The connection was closed because something changed the encrypted data on its way here.",
         ProtocolError.HandshakeTimedOut => "The other device didn't answer in time.",
+        ProtocolError.UnexpectedPairing => "The other device asked to pair, but this device wasn't expecting it.",
         _ => error.ToString(),
     };
 }

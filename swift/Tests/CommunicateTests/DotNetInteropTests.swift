@@ -17,19 +17,20 @@ struct DotNetInteropTests {
     }
 
     /// Starts the .NET sample with `arguments` and returns it with its standard output lines.
-    private func runSample(_ arguments: [String]) throws -> (Process, AsyncLineSequence<FileHandle.AsyncBytes>) {
+    private func runSample(_ arguments: [String], input: Pipe? = nil) throws -> (Process, AsyncLineSequence<FileHandle.AsyncBytes>) {
         let process = Process()
         process.executableURL = URL(filePath: "/usr/bin/env")
         process.arguments = ["dotnet", samplePath] + arguments
         let output = Pipe()
         process.standardOutput = output
+        if let input { process.standardInput = input }
         try process.run()
         return (process, output.fileHandleForReading.bytes.lines)
     }
 
     @Test("A Swift client sends messages to a .NET server and gets them back")
     func swiftClient() async throws {
-        let (process, lines) = try runSample(["echo", "--no-bonjour"])
+        let (process, lines) = try runSample(["echo", "--no-bonjour", "--no-pairing"])
         defer { process.terminate() }
 
         var port: UInt16?
@@ -84,7 +85,7 @@ struct DotNetInteropTests {
                 await connection.close()
             }
 
-            let (process, lines) = try runSample(["send", "127.0.0.1", "\(port)", "--text", "Hello from .NET", "--file", file.path])
+            let (process, lines) = try runSample(["send", "127.0.0.1", "\(port)", "--text", "Hello from .NET", "--file", file.path, "--no-pairing"])
             var output: [String] = []
             for try await line in lines {
                 output.append(line)
@@ -97,6 +98,63 @@ struct DotNetInteropTests {
                 "Swift Echo: public.png 600000 bytes \(file.lastPathComponent) echo=true",
                 "Swift Echo said goodbye.",
             ])
+            group.cancelAll()
+        }
+    }
+
+    @Test("A Swift client pairs with a .NET server, which then knows it")
+    @MainActor
+    func swiftClientPairs() async throws {
+        let (process, lines) = try runSample(["echo", "--no-bonjour"])
+        defer { process.terminate() }
+        var output = lines.makeAsyncIterator()
+        var port: UInt16?
+        while port == nil, let line = try await output.next() {
+            if line.hasPrefix("Listening on port ") { port = UInt16(line.split(separator: " ")[3]) }
+        }
+
+        let communicator = Communicator(serviceType: "test", name: "Zoë’s Mac", identity: DeviceIdentity())
+        let devices = TrustedDevices(defaults: nil)
+        var codes = 0
+        for _ in 0..<2 {
+            let connection = communicator.connect(host: "127.0.0.1", port: try #require(port))
+            try await connection.pair(using: devices) { request in
+                codes += 1
+                // The first code is wrong.
+                if !request.isRetry { return "000000" }
+                while let line = try await output.next() {
+                    if line.hasPrefix("Code for Zoë’s Mac: ") { return String(line.suffix(6)) }
+                }
+                return ""
+            }
+            try await connection.send(.text("Hello"))
+            #expect(try await connection.receive()?.text == "Hello")
+            await connection.finish()
+        }
+        #expect(codes == 2)
+        #expect(devices.all.count == 1)
+    }
+
+    @Test("A .NET client pairs with a Swift server")
+    @MainActor
+    func dotNetClientPairs() async throws {
+        try await withThrowingTaskGroup { group in
+            let host = PairingHost(trustedDevices: TrustedDevices(defaults: nil))
+            let port = try await startServer(name: "Swift Echo", in: &group) { connection in
+                try await host.admit(connection)
+                for try await message in connection.messages { try await connection.send(message) }
+            }
+            let input = Pipe()
+            let (process, lines) = try runSample(["send", "127.0.0.1", "\(port)", "--text", "Hello from .NET"], input: input)
+            try await waitUntil { !host.requests.isEmpty }
+            input.fileHandleForWriting.write(Data("000000\n\(host.requests[0].code)\n".utf8))
+
+            var output: [String] = []
+            for try await line in lines { output.append(line) }
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+            #expect(output == ["Swift Echo: Hello from .NET", "Swift Echo said goodbye."])
+            #expect(host.trustedDevices.all.count == 1 && host.requests.isEmpty)
             group.cancelAll()
         }
     }

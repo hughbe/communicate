@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Security.Cryptography;
+using System.Text;
 
 namespace Communicate;
 
@@ -7,7 +9,7 @@ namespace Communicate;
 /// <para>
 /// Each side of a <see cref="Connection"/> proves that it holds the key for its
 /// <see cref="PublicIdentity"/>. To recognize a device later, save its public identity after
-/// checking who it belongs to, for example with a <see cref="CodeExchange"/>.
+/// checking who it belongs to. Pairing with a <see cref="PairingHost"/> does both.
 /// </para>
 /// <para>
 /// Use the same identity each time the app runs. Save <see cref="SecretRepresentation"/> the
@@ -60,8 +62,8 @@ public sealed class DeviceIdentity
 /// </summary>
 /// <remarks>
 /// Two connections with equal public identities reached the same device. The identity alone
-/// doesn't say whose device that is. Find that out once, for example with a
-/// <see cref="CodeExchange"/>, and then save the identity to recognize the device.
+/// doesn't say whose device that is. Pair with the device to find out, and keep it in
+/// <see cref="TrustedDevices"/> to recognize it later.
 /// </remarks>
 public sealed class PublicIdentity : IEquatable<PublicIdentity>
 {
@@ -101,4 +103,33 @@ public sealed class PublicIdentity : IEquatable<PublicIdentity>
 /// <summary>The device at the other end of a connection.</summary>
 /// <param name="Name">The name the device gave. Any device can claim any name.</param>
 /// <param name="Identity">The public key that the device proved to have.</param>
-public sealed record RemoteDevice(string Name, PublicIdentity Identity);
+public sealed record RemoteDevice(string Name, PublicIdentity Identity)
+{
+    /// <summary>
+    /// The name on one line and cut to 64 characters. A device can send any text as its name, so show
+    /// this and not <see cref="Name"/>.
+    /// </summary>
+    public string DisplayName
+    {
+        get
+        {
+            var visible = new StringBuilder();
+            foreach (var rune in Name.EnumerateRunes())
+            {
+                // Characters that reverse the direction of text can disguise a name. The joiner that
+                // some emoji need is in the same category.
+                var isHidden = Rune.GetUnicodeCategory(rune) switch
+                {
+                    UnicodeCategory.Control or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator => true,
+                    UnicodeCategory.Format => rune.Value != 0x200D,
+                    _ => false,
+                };
+                visible.Append(isHidden ? " " : rune.ToString());
+            }
+            var line = string.Join(' ', visible.ToString().Split(' ', StringSplitOptions.RemoveEmptyEntries));
+            var characters = new StringInfo(line);
+            var shown = characters.LengthInTextElements > 64 ? characters.SubstringByTextElements(0, 64) : line;
+            return shown.TrimEnd() is { Length: > 0 } name ? name : "Unnamed device";
+        }
+    }
+}

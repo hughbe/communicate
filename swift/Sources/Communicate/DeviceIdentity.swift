@@ -5,8 +5,8 @@ import Security
 /// The secret key that proves who a device is.
 ///
 /// Each side of a ``Connection`` proves that it holds the key for its ``publicIdentity``. To
-/// recognize a device later, save its public identity after checking who it belongs to, for
-/// example with a ``CodeExchange``.
+/// recognize a device later, save its public identity after checking who it belongs to. Pairing
+/// with a ``PairingHost`` does both.
 ///
 /// Use the same identity each time the app runs. ``stored(in:)`` creates one the first time and
 /// keeps it in the keychain. An identity made with ``init()`` lasts only as long as you keep it.
@@ -73,8 +73,8 @@ public struct DeviceIdentity: Sendable {
 /// ``DeviceIdentity``.
 ///
 /// Two connections with equal public identities reached the same device. The identity alone
-/// doesn't say whose device that is. Find that out once, for example with a ``CodeExchange``,
-/// and then save the identity to recognize the device.
+/// doesn't say whose device that is. Pair with the device to find out, and keep it in
+/// ``TrustedDevices`` to recognize it later.
 public struct PublicIdentity: Sendable, Hashable, Codable, CustomStringConvertible {
     /// The public key in X9.63 form, which is 65 bytes.
     public let rawRepresentation: Data

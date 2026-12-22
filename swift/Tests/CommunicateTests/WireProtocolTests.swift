@@ -96,10 +96,10 @@ struct WireProtocolTests {
     @Test("Hellos from other protocols and versions are rejected")
     func helloValidation() throws {
         #expect(throws: ProtocolError.notCommunicate) {
-            try WireProtocol.checkHello(Data(#"{"protocolName":"other","version":2}"#.utf8))
+            try WireProtocol.checkHello(Data(#"{"protocolName":"other","version":1}"#.utf8))
         }
-        #expect(throws: ProtocolError.unsupportedVersion(1)) {
-            try WireProtocol.checkHello(Data(#"{"protocolName":"communicate","version":1}"#.utf8))
+        #expect(throws: ProtocolError.unsupportedVersion(2)) {
+            try WireProtocol.checkHello(Data(#"{"protocolName":"communicate","version":2}"#.utf8))
         }
         #expect(throws: ProtocolError.malformedFrame) {
             try WireProtocol.checkHello(Data("nope".utf8))

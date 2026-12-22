@@ -36,8 +36,8 @@ for try await peers in communicator.peers() {
   an image, a file, or a type your app defines.
 - Every connection is encrypted. The keys combine P-256 with the post-quantum method ML-KEM-768,
   so a recording made today can't be read later by breaking only one of them.
-- Devices can recognize each other by a saved key, and a short code typed by the user checks a
-  device the first time.
+- Pairing with a six-digit code that the user types once. After that either device can connect to the
+  other without one. `CommunicateUI` has the screens.
 - Large messages are sent in 256 KiB chunks. The receiver can report progress, and messages
   sent from several tasks at once are interleaved so a short one doesn't wait behind a file.
 - Built on the async Network framework APIs, with Swift 6 strict concurrency.
@@ -85,7 +85,7 @@ The Swift package has DocC documentation. In Xcode, choose Product > Build Docum
 articles are also readable on GitHub:
 
 - [Getting started](swift/Sources/Communicate/Communicate.docc/GettingStarted.md) covers setup,
-  publishing, browsing, sending, receiving and the SwiftUI views.
+  publishing, browsing, sending, receiving, pairing and the SwiftUI views.
 - [Protocol](swift/Sources/Communicate/Communicate.docc/Protocol.md) is the specification of the
   bytes on the wire, with diagrams and a worked example. Read it if you want to write a
   Communicate implementation for another platform.
@@ -93,7 +93,8 @@ articles are also readable on GitHub:
 ## Demo
 
 `CommunicateDemo` is a Mac app that finds other devices, connects to them, and sends text and
-files by drag and drop. Run it on two Macs on the same network, or twice on one Mac:
+files by drag and drop. It asks for a pairing code each time it runs, because it doesn't save the
+devices it paired with. Run it on two Macs on the same network, or twice on one Mac:
 
 ```bash
 swift run CommunicateDemo
@@ -125,13 +126,10 @@ on both Windows and Linux.
 | `scripts` | The test that runs both libraries against each other, and the script that calculates `testdata` |
 | `testdata` | Values that the encryption tests of both libraries are checked against |
 
-## Version 2
+## The 2015 libraries
 
-This version is a rewrite of the 2015 Objective-C and C# libraries. The API and the protocol
-have both changed, and version 2 devices cannot talk to devices running the old libraries. It
-uses version 3 of the protocol. Earlier commits of the rewrite used version 2, which had no
-encryption.
-The Protocol article lists the differences.
+This is a rewrite of the 2015 Objective-C and C# libraries. The API and the protocol have both
+changed, so devices that use it can't talk to devices running the old libraries.
 
 ## License
 

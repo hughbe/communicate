@@ -1,6 +1,6 @@
 # Protocol
 
-The bytes that Communicate devices exchange, in version 3 of the protocol.
+The bytes that Communicate devices exchange, in version 1 of the protocol.
 
 @Metadata {
     @PageKind(article)
@@ -12,8 +12,8 @@ The Swift package and the .NET library in the repository's `dotnet` folder both 
 this protocol, and any other implementation that follows it can talk to them.
 ``WireProtocol`` is the Swift implementation.
 
-Version 3 encrypts every connection. It isn't compatible with version 2, which had no
-encryption, or with the formats of the 2015 Objective-C and C# libraries.
+The protocol isn't compatible with the 2015 Objective-C and C# libraries, which used formats without
+a version number.
 
 ### Connection lifecycle
 
@@ -24,13 +24,16 @@ encryption, or with the formats of the 2015 Objective-C and C# libraries.
 3. Each side sends a `hello` frame that names the protocol version.
 4. The two sides exchange three `handshake` frames. These agree on new encryption keys, prove
    each side's identity, and tell each side the other's name.
-5. Either side sends messages at any time, encrypted. A message is a `header` frame followed by
+5. If the app uses pairing, the two sides exchange `pairing` frames until each knows that it
+   trusts the other.
+6. Either side sends messages at any time, encrypted. A message is a `header` frame followed by
    zero or more `chunk` frames.
-6. A side that has nothing more to send writes a `goodbye` frame. Once both sides have said
+7. A side that has nothing more to send writes a `goodbye` frame. Once both sides have said
    goodbye, each shuts down its half of the TCP connection.
 
 In the handshake, the side that opened the TCP connection is the *initiator* and the side that
-accepted it is the *responder*. After the handshake there is no difference between them.
+accepted it is the *responder*. Pairing depends on which side is which too. After that there is no
+difference between them.
 
 ### Discovery
 
@@ -66,15 +69,16 @@ Hellos, handshake messages and everything that is encrypted are frames:
 | 3    | chunk     | 4-byte message ID, then content bytes (see Chunk below) |
 | 4    | goodbye   | Empty                                                   |
 | 5    | handshake | One handshake message (see Handshake below)             |
+| 6    | pairing   | JSON object (see Pairing below)                         |
 
-Hello and handshake frames are sent as they are, and only before the encryption starts. Header,
-chunk and goodbye frames are sent only inside encrypted records.
+Hello and handshake frames are sent as they are, and only before the encryption starts. The
+other frames are sent only inside encrypted records.
 
 A receiver that reads a frame type it does not know must close the connection.
 
 All JSON in the protocol is UTF-8. Senders write object keys in sorted order and do not add
 whitespace, which makes the bytes predictable for tests. Receivers must accept any valid JSON
-and must ignore keys they do not know, so later revisions of version 3 can add optional keys.
+and must ignore keys they do not know, so later revisions of version 1 can add optional keys.
 
 ### Hello
 
@@ -82,13 +86,13 @@ The first frame each side sends is a hello. Neither side waits for the other's h
 sending its own.
 
 ```json
-{"protocolName":"communicate","version":3}
+{"protocolName":"communicate","version":1}
 ```
 
 | Key            | Type    | Meaning                                         |
 |----------------|---------|-------------------------------------------------|
 | `protocolName` | string  | Always `"communicate"`.                         |
-| `version`      | integer | Always `3` for this version of the protocol.    |
+| `version`      | integer | Always `1` for this version of the protocol.    |
 
 A receiver must close the connection if:
 
@@ -113,7 +117,7 @@ Those documents define the calculations. This protocol fills in these details:
 
 | Part | Value |
 |------|-------|
-| Prologue | The ASCII text `communicate 3` |
+| Prologue | The ASCII text `communicate 1` |
 | Elliptic curve | P-256. Public keys are in the 65-byte uncompressed X9.63 form, and a shared secret is the 32-byte x-coordinate. |
 | Key encapsulation | ML-KEM-768 ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)). Public keys are 1184 bytes and ciphertexts are 1088 bytes. |
 | Cipher | AES-256-GCM with 16-byte tags. The nonce is 4 zero bytes and then the 8-byte big-endian counter. |
@@ -155,8 +159,7 @@ handshake can't be decrypted. Both implementations also close it if the handshak
 - Identities are proved with P-256 only. An attacker who already has such a quantum computer
   while the devices are connecting could pretend to be one of them.
 - The handshake proves *which key* the other device has, and doesn't say whose device it is. An
-  app must check that itself, with an identity it saved or with a code, as described in
-  Checking a code below. An app that skips this can be connected to an attacker's device.
+  app finds that out by pairing. An app that skips this can be connected to an attacker's device.
 
 ### Records
 
@@ -182,6 +185,77 @@ The contents of the records, joined together in order, are the frames. A record 
 a frame, one frame or several. Both implementations start a new record for each frame.
 
 Keys are used for the whole connection and are not replaced while it is open.
+
+### Pairing
+
+Pairing lets the user decide which devices may connect. The first time two devices meet, the
+responder, called the *host* here, shows a six-digit code, and the user types it on the initiator,
+called the *client*. Each side then saves the other's identity. After that either device can
+connect to the other without a code.
+
+An app either pairs on every connection, before it sends any messages, or not at all. Both devices
+must run apps that make the same choice. The value of a pairing frame is a JSON object of at most
+4096 bytes. Its `type` says which other keys it has:
+
+| Type         | From   | Other keys                | Meaning |
+|--------------|--------|---------------------------|---------|
+| `request`    | Client | `trusted`: boolean        | Asks to pair. `trusted` says whether the client has saved the host's identity. |
+| `accepted`   | Host   |                           | Each side trusts the other already. Pairing is finished. |
+| `codeNeeded` | Host   | `attemptsLeft`: integer   | The host is showing a code. |
+| `share`      | Both   | `value`: base64 string    | One side's share, 32 bytes (see Checking a code below). |
+| `proof`      | Both   | `value`: base64 string    | One side's proof, 32 bytes. The host's proof finishes pairing. |
+| `wrongCode`  | Host   | `attemptsLeft`: integer   | The client's proof was wrong. |
+| `refused`    | Host   | `reason`: string          | The host won't pair. |
+
+When both sides trust each other, pairing takes two frames:
+
+```
+client  {"trusted":true,"type":"request"}
+host    {"type":"accepted"}
+```
+
+Otherwise the host shows a code. In this example the user types a wrong code and then the right one:
+
+```
+client  {"trusted":false,"type":"request"}
+host    {"attemptsLeft":3,"type":"codeNeeded"}
+client  {"type":"share","value":"…"}
+host    {"type":"share","value":"…"}
+client  {"type":"proof","value":"…"}
+host    {"attemptsLeft":2,"type":"wrongCode"}
+client  {"type":"share","value":"…"}
+host    {"type":"share","value":"…"}
+client  {"type":"proof","value":"…"}
+host    {"type":"proof","value":"…"}
+```
+
+The host can send `refused` at any time after the request. The `reason` is `declined` if the user
+turned the request down, `expired` if the code was shown for too long, and `unavailable` if the
+host isn't accepting new devices. A client treats a reason that it doesn't know as `unavailable`.
+
+A host must:
+
+- send `accepted` only if `trusted` is `true` and it has saved the client's identity,
+- make a new random code for each connection,
+- count an attempt when the client's share arrives, and not when its proof does,
+- close the connection after the third wrong code,
+- limit how many wrong codes it accepts from all clients together, and
+- send its proof, and save the client's identity, only if the client's proof is right and the
+  request hasn't been declined or expired in the meantime.
+
+A client must:
+
+- close the connection if it gets `accepted` from a host that it doesn't trust,
+- let the user try at most three codes, whatever `attemptsLeft` says, and
+- save the host's identity only if the host's proof is right.
+
+Either side must close the connection if a pairing frame arrives out of order or a message arrives
+before pairing has finished. A side that stops pairing says goodbye.
+
+Both implementations accept ten wrong codes in ten minutes from all devices together, let three
+devices wait for a code at once, and show a code for five minutes. When a device that is waiting
+connects again, its earlier request expires. Each side waits 10 seconds for a reply that doesn't
+depend on the user.
 
 ### Messages
 
@@ -250,7 +324,8 @@ A receiver must close the connection if:
 - a header arrives with an ID that is still in progress,
 - a message's chunks carry more than `length` bytes, or
 - a frame is larger than the receiver accepts. Both implementations accept hello and
-  handshake values of up to 65535 bytes, header values of up to 1 MiB and chunk values of up to 16 MiB plus the 4-byte message ID, or
+  handshake values of up to 65535 bytes, pairing values of up to 4096 bytes, header values of up to
+  1 MiB and chunk values of up to 16 MiB plus the 4-byte message ID, or
 - a header asks for more content than the receiver is willing to accept. The Swift
   implementation accepts up to 4 GiB by default, and the .NET implementation accepts just
   under 2 GiB, the largest array .NET can allocate.
@@ -277,12 +352,12 @@ connection was lost, or the other side stopped without closing it properly.
 
 ### Worked example
 
-Device "A" connects to device "B", sends the text `Hi`, and says goodbye. This is everything it
-writes:
+Device "A" connects to device "B", sends the text `Hi` without pairing, and says goodbye. This is
+everything it writes:
 
 ```
 01 00 00 00 2a                      hello, 42 bytes
-{"protocolName":"communicate","version":3}
+{"protocolName":"communicate","version":1}
 
 05 00 00 04 e1                      handshake message 1, 1249 bytes
 e (65 bytes), e1 (1184 bytes)
@@ -317,12 +392,9 @@ connection writes them.
 ### Checking a code
 
 Two devices that meet for the first time can't tell whether an attacker's device is between them.
-An app can rule that out by showing a short code on one device and asking the user to type it on
-the other. ``CodeExchange`` checks the code without revealing it. An app that remembers
-identities needs this only once for each pair of devices.
-
-The exchange is part of the library and not of the connection. The app sends its four values in
-messages of its own, in this order:
+Pairing rules that out with a code exchange, which checks that both sides know the same code without
+revealing it. An app that needs to check a code in another way can use ``CodeExchange`` directly
+and send the four values in messages of its own. They go in this order:
 
 1. The side where the code was typed sends its share.
 2. The side that shows the code sends its share.
@@ -356,22 +428,3 @@ Because `binding` is different for every connection, an attacker who passes the 
 two connections gets proofs that don't match. Watching an exchange reveals nothing about the
 code, and taking part in one tests a single guess. A six-digit code is therefore enough if the
 showing side allows only a few attempts.
-
-### Changes from version 2
-
-- Every connection is encrypted, and each side proves an identity key.
-- The device's name moved from the hello, which anyone can read, to the encrypted introduction.
-- The handshake frame type was added.
-
-### Changes from version 1
-
-Version 1 was never a single format. The Objective-C library used a 14-byte prefix with a
-2-byte type, and the C# library used a 16-byte prefix with a 4-byte type. Both used
-little-endian lengths and had no hello. Version 2 changed this:
-
-- Every connection starts with a hello that names the protocol and version.
-- Content is labelled with a uniform type identifier instead of a numeric type.
-- Content travels in chunks tagged with a message ID, so messages can be interleaved and
-  receivers can report progress.
-- Lengths are big-endian.
-- A goodbye frame replaces the old termination message.

@@ -33,6 +33,7 @@ func startRawServer(
 func startServer(
     name: String = "Server",
     in group: inout ThrowingTaskGroup<Void, any Error>,
+    isolation: isolated (any Actor)? = #isolation,
     handler: @escaping @Sendable (Connection) async throws -> Void
 ) async throws -> UInt16 {
     let (ports, continuation) = AsyncStream.makeStream(of: UInt16.self)

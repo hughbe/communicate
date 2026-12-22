@@ -100,7 +100,7 @@ public class LoopbackTests
     public async Task A_stream_that_ends_without_a_goodbye_is_an_error()
     {
         // During the handshake.
-        var (port, _) = StartRawServer(socket => socket.SendAsync(Frame(1, """{"protocolName":"communicate","version":3}""")));
+        var (port, _) = StartRawServer(socket => socket.SendAsync(Frame(1, """{"protocolName":"communicate","version":1}""")));
         var error = await Assert.ThrowsAnyAsync<Exception>(() => Connection.ConnectAsync("127.0.0.1", port));
         Assert.True(error is IOException or ProtocolException { Error: ProtocolError.EndedWithoutGoodbye });
 
