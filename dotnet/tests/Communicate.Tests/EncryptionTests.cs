@@ -74,10 +74,11 @@ public class EncryptionTests
         Assert.NotEqual(secret, key.Decapsulate(ciphertext));
 
         // Numbers that are too large, and keys of the wrong length.
+        // Linux reports some of these with a type derived from CryptographicException.
         byte[] tooLarge = [0xFF, 0xFF, 0xFF, .. key.PublicKey[3..]];
-        Assert.Throws<CryptographicException>(() => MLKem768Key.Encapsulate(tooLarge, useSystem));
-        Assert.Throws<CryptographicException>(() => MLKem768Key.Encapsulate(key.PublicKey[1..], useSystem));
-        Assert.Throws<CryptographicException>(() => key.Decapsulate(ciphertext[1..]));
+        Assert.ThrowsAny<CryptographicException>(() => MLKem768Key.Encapsulate(tooLarge, useSystem));
+        Assert.ThrowsAny<CryptographicException>(() => MLKem768Key.Encapsulate(key.PublicKey[1..], useSystem));
+        Assert.ThrowsAny<CryptographicException>(() => key.Decapsulate(ciphertext[1..]));
     }
 
     [Fact]
