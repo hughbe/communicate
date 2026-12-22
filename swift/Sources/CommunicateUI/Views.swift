@@ -47,7 +47,8 @@ public struct PeerList: View {
     }
 }
 
-/// Shows the contents of a message: text, an image, a file name or a byte count.
+/// Shows the contents of a message. Sound and video can be played. For other files it shows the name
+/// and size.
 public struct MessageContentView: View {
     private let message: Message
 
@@ -63,14 +64,12 @@ public struct MessageContentView: View {
                 .textSelection(.enabled)
         } else if message.isImage {
             imageView
+        } else if message.isAudio {
+            AudioMessageView(message: message)
+        } else if message.isVideo {
+            VideoMessageView(message: message)
         } else {
-            Label {
-                Text(message.name ?? message.contentType.localizedDescription ?? "Data")
-                Text(Int64(message.content.count), format: .byteCount(style: .file))
-                    .foregroundStyle(.secondary)
-            } icon: {
-                Image(systemName: "doc")
-            }
+            FileLabel(message: message, systemImage: "doc")
         }
     }
 

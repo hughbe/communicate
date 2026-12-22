@@ -371,18 +371,19 @@ public final class CommunicationSession {
             closingConnections.remove(connection.id)
         }
         do {
+            if !isIncoming, !isReady { pendingConnections.append(connection) }
             if let trustedDevices, let pairingHost, !isReady {
                 if isIncoming {
                     // The other device tells its user why pairing failed.
                     guard (try? await pairingHost.admit(connection)) != nil else { return false }
                 } else {
-                    pendingConnections.append(connection)
                     try await pairingPrompt.pair(connection, using: trustedDevices)
-                    pendingConnections.removeAll { $0 == connection }
                 }
             }
-            if !closingConnections.contains(connection.id) { connections.append(connection) }
             let device = try await connection.opened()
+            // Nothing from here to `record` waits, so whoever sees the connection also sees its event.
+            pendingConnections.removeAll { $0 == connection }
+            if !closingConnections.contains(connection.id) { connections.append(connection) }
             reconnections.filter { $0.device.identity == device.identity }.forEach(cancel)
             let replacesEarlier = isIncoming && closeEarlierConnections(than: connection)
             if connections.contains(connection) { record(isReady || replacesEarlier ? .reconnected : .connected, connection) }
@@ -393,7 +394,12 @@ public final class CommunicationSession {
                 log.append(Entry(date: .now, direction: .received, connectionID: connection.id, message: message))
             }
             // The other side said goodbye. Say goodbye too, and let what this side sent arrive.
-            if connections.contains(connection) { record(.disconnectedByOtherDevice, connection) }
+            // It also does that when this device connects again, perhaps before that has finished here,
+            // and then the devices are still connected.
+            let isReplaced = (connections + pendingConnections).contains {
+                $0 != connection && $0.peer?.identity == device.identity
+            }
+            if connections.contains(connection), !isReplaced { record(.disconnectedByOtherDevice, connection) }
             connections.removeAll { $0 == connection }
             await connection.finish()
             return false

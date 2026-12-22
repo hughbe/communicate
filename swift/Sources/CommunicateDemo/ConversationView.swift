@@ -1,3 +1,4 @@
+import AVFoundation
 import Communicate
 import CommunicateUI
 import PhotosUI
@@ -11,6 +12,10 @@ struct ConversationView: View {
     @State private var isImportingFile = false
     @State private var isPickingPhoto = false
     @State private var photo: PhotosPickerItem?
+    @State private var isShowingCamera = false
+    @State private var isRecordingAudio = false
+    /// How many attachments are being read or sent.
+    @State private var sendingCount = 0
 
     var body: some View {
         messages
@@ -21,16 +26,39 @@ struct ConversationView: View {
             #endif
             .fileImporter(isPresented: $isImportingFile, allowedContentTypes: [.item]) { result in
                 switch result {
-                case .success(let url): Task { await sendFile(at: url) }
-                case .failure(let error): session.lastError = error.localizedDescription
+                case .success(let url): sendFile(at: url)
+                case .failure(let error): show(error)
                 }
             }
-            .photosPicker(isPresented: $isPickingPhoto, selection: $photo, matching: .images)
+            .photosPicker(isPresented: $isPickingPhoto, selection: $photo, matching: .any(of: [.images, .videos]))
             .onChange(of: photo) {
                 guard let item = photo else { return }
                 photo = nil
-                Task { await sendPhoto(item) }
+                sendAttachment { try await .picked(item) }
             }
+            #if os(iOS)
+            .fullScreenCover(isPresented: $isShowingCamera) { camera.ignoresSafeArea() }
+            #else
+            .sheet(isPresented: $isShowingCamera) { camera }
+            #endif
+            .sheet(isPresented: $isRecordingAudio) {
+                AudioRecorderView { message in sendAttachment { message } } fail: { show($0) }
+            }
+    }
+
+    private var camera: some View {
+        CameraView { message in sendAttachment { message } } fail: { show($0) }
+    }
+
+    private func openCamera() async {
+        guard CaptureError.canCapture else { return show(CaptureError.needsApp) }
+        // Without permission the system's camera opens, but shows nothing and takes no pictures.
+        guard await AVCaptureDevice.requestAccess(for: .video) else { return show(CaptureError.cameraNotAllowed) }
+        isShowingCamera = true
+    }
+
+    private func show(_ error: any Error) {
+        session.lastError = error.localizedDescription
     }
 
     private var title: String {
@@ -55,6 +83,11 @@ struct ConversationView: View {
                     case .event(let event): EventRow(event: event)
                     }
                 }
+                if sendingCount > 0 {
+                    ProgressView("Sending")
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
                 ForEach(session.connections) { connection in
                     if let transfer = session.transfers[connection.id] {
                         ProgressView("Receiving", value: transfer.fractionCompleted)
@@ -71,15 +104,13 @@ struct ConversationView: View {
                     "No Messages",
                     systemImage: "bubble.left.and.bubble.right",
                     description: Text(session.connections.isEmpty && session.reconnections.isEmpty
-                                      ? "Connect to a device to send it text, photos and files."
-                                      : "Send text, or attach a photo or file.")
+                                      ? "Connect to a device to send it text, photos, videos, recordings and files."
+                                      : "Send text, or attach a photo, video, recording or file.")
                 )
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
-            Task {
-                for url in urls { await sendFile(at: url) }
-            }
+            urls.forEach(sendFile)
             return !urls.isEmpty
         }
     }
@@ -87,7 +118,14 @@ struct ConversationView: View {
     private var composer: some View {
         HStack {
             Menu("Attach", systemImage: "paperclip") {
-                Button("Photo", systemImage: "photo") { isPickingPhoto = true }
+                Button("Photo or Video", systemImage: "photo") { isPickingPhoto = true }
+                Button("Camera", systemImage: "camera") {
+                    Task { await openCamera() }
+                }
+                .disabled(!CameraView.isAvailable)
+                Button("Record Audio", systemImage: "mic") {
+                    CaptureError.canCapture ? isRecordingAudio = true : show(CaptureError.needsApp)
+                }
                 Button("File", systemImage: "doc") { isImportingFile = true }
             }
             .labelStyle(.iconOnly)
@@ -116,23 +154,20 @@ struct ConversationView: View {
         Task { await session.send(.text(text)) }
     }
 
-    private func sendPhoto(_ item: PhotosPickerItem) async {
-        do {
-            guard let data = try await item.loadTransferable(type: Data.self) else { return }
-            let type = item.supportedContentTypes.first { $0.conforms(to: .image) } ?? .image
-            await session.send(.image(data, contentType: type))
-        } catch {
-            session.lastError = error.localizedDescription
+    /// Sends what `load` returns, and shows that it's happening, because a video can take a while.
+    private func sendAttachment(_ load: @escaping () async throws -> Message) {
+        sendingCount += 1
+        Task {
+            do { await session.send(try await load()) } catch { show(error) }
+            sendingCount -= 1
         }
     }
 
-    private func sendFile(at url: URL) async {
-        let accessing = url.startAccessingSecurityScopedResource()
-        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-        do {
-            await session.send(try .file(at: url))
-        } catch {
-            session.lastError = error.localizedDescription
+    private func sendFile(at url: URL) {
+        sendAttachment {
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            return try .file(at: url)
         }
     }
 }

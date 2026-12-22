@@ -220,8 +220,11 @@ struct ReconnectionTests {
             let dropped = try await connectAndDrop(relay)
             relay.redirect(to: try await startRawServer(in: &group) { _ in try await Task.sleep(for: .seconds(60)) })
             let policy = ReconnectionPolicy(maximumAttempts: 2, attemptTimeout: .milliseconds(200), maximumDelay: .milliseconds(10))
-            await #expect(throws: ProtocolError.handshakeTimedOut) { try await dropped.reconnect(using: clientTrusts, policy: policy) }
-            #expect(relay.accepted == 3)
+            let attempts = Mutex<[Int]>([])
+            await #expect(throws: ProtocolError.handshakeTimedOut) {
+                try await dropped.reconnect(using: clientTrusts, policy: policy) { attempt in attempts.withLock { $0.append(attempt) } }
+            }
+            #expect(attempts.withLock { $0 } == [1, 2])
             group.cancelAll()
         }
     }
@@ -347,13 +350,22 @@ struct SessionReconnectionTests {
         return relay
     }
 
-    /// Checks for half a second that the guest doesn't connect again.
+    /// Checks that the guest stops connecting through the relay.
+    private func expectNoMoreTries(_ relay: Relay) async throws {
+        // A try that was already on its way can still reach the relay, and that takes a while on a
+        // busy machine. If the guest hadn't stopped, it would try every 20 ms and never be quiet.
+        var isQuiet = false
+        for _ in 0..<10 where !isQuiet {
+            let accepted = relay.accepted
+            try await Task.sleep(for: .milliseconds(500))
+            isQuiet = relay.accepted == accepted
+        }
+        #expect(isQuiet)
+    }
+
+    /// Checks that the guest stops connecting and stays disconnected.
     private func expectNoReconnection(_ relay: Relay) async throws {
-        // A try that was already on its way can still reach the relay, so wait for the count to settle.
-        try await Task.sleep(for: .milliseconds(200))
-        let accepted = relay.accepted
-        try await Task.sleep(for: .milliseconds(500))
-        #expect(relay.accepted == accepted)
+        try await expectNoMoreTries(relay)
         #expect(guest.connections.isEmpty)
         #expect(guest.reconnections.isEmpty)
     }
@@ -485,9 +497,7 @@ struct SessionReconnectionTests {
             guest.connect(host: "127.0.0.1", port: port)
             try await waitUntil { guest.connections.count == 1 && guest.reconnections.isEmpty }
             relay.unblock()
-            let accepted = relay.accepted
-            try await Task.sleep(for: .milliseconds(300))
-            #expect(relay.accepted == accepted)
+            try await expectNoMoreTries(relay)
             #expect(guest.connections.count == 1 && host.connections.count == 1)
             #expect(guest.lastError == nil && host.lastError == nil)
             group.cancelAll()
@@ -507,6 +517,7 @@ struct SessionReconnectionTests {
             try await waitUntil { guest.log.contains { $0.message.text == "once" } }
             #expect(host.log.count == 1 && guest.log.count == 1)
             #expect(host.events.map(\.kind) == [.connected, .reconnected])
+            #expect(guest.events.map(\.kind) == [.connected, .connected])
             #expect(guest.lastError == nil && host.lastError == nil)
             group.cancelAll()
         }

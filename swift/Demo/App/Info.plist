@@ -6,6 +6,10 @@
 	<array>
 		<string>_communicate-demo._tcp</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>The demo sends the photos and videos you take to the devices you are connected to.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>The demo sends the sound and videos you record to the devices you are connected to.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>The demo finds other devices on your local network and exchanges messages with them.</string>
 </dict>

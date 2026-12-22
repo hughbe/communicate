@@ -94,7 +94,7 @@ articles are also readable on GitHub:
 ## Demo
 
 `CommunicateDemo` is an app for iPhone, iPad and Mac that finds other devices, connects to them, and
-sends text, photos and files.
+sends text, photos, videos, sound recordings and files.
 
 On a Mac, run it with:
 
@@ -102,7 +102,11 @@ On a Mac, run it with:
 swift run CommunicateDemo
 ```
 
-You can run it twice on one Mac. It asks for a pairing code each time it runs, because the Mac version
+The camera and microphone don't work that way, because macOS only lets an app use them if it says why.
+To use them, open `swift/Demo/CommunicateDemo.xcodeproj` in Xcode and run it with **My Mac** as the
+destination.
+
+You can run the demo twice on one Mac. It asks for a pairing code each time it runs, because the Mac version
 doesn't save the devices it paired with.
 
 On an iPhone or iPad:

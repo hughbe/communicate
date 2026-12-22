@@ -88,6 +88,16 @@ extension Message {
         contentType.conforms(to: .image)
     }
 
+    /// Whether the content is sound without a picture.
+    public var isAudio: Bool {
+        contentType.conforms(to: .audio)
+    }
+
+    /// Whether the content is a video.
+    public var isVideo: Bool {
+        contentType.conforms(to: .movie)
+    }
+
     /// Decodes the content as JSON.
     public func decode<Value: Decodable>(_ type: Value.Type = Value.self, decoder: JSONDecoder = JSONDecoder()) throws -> Value {
         try decoder.decode(type, from: content)
