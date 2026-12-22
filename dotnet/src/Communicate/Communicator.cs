@@ -48,7 +48,11 @@ public sealed record PublishOptions
 /// </remarks>
 /// <param name="serviceType">The Bonjour service type. Every device that should find this one must use the same type.</param>
 /// <param name="name">The name other devices see. Defaults to <see cref="DefaultName"/>.</param>
-public sealed class Communicator(ServiceType serviceType, string? name = null)
+/// <param name="identity">
+/// The key that proves who this device is. The default is a new one, which other devices can't
+/// recognize after the app quits.
+/// </param>
+public sealed class Communicator(ServiceType serviceType, string? name = null, DeviceIdentity? identity = null)
 {
     /// <summary>This computer's name.</summary>
     public static string DefaultName => Environment.MachineName;
@@ -56,8 +60,11 @@ public sealed class Communicator(ServiceType serviceType, string? name = null)
     /// <summary>The Bonjour service type to publish and browse for.</summary>
     public ServiceType ServiceType { get; } = serviceType;
 
-    /// <summary>The name other devices see, in Bonjour and in each connection's hello.</summary>
+    /// <summary>The name other devices see, in Bonjour and on each connection.</summary>
     public string Name { get; } = name ?? DefaultName;
+
+    /// <summary>The key that proves who this device is on each connection.</summary>
+    public DeviceIdentity Identity { get; } = identity ?? new DeviceIdentity();
 
     /// <summary>
     /// The largest message content this side accepts, in bytes. A connection to a device that
@@ -123,7 +130,7 @@ public sealed class Communicator(ServiceType serviceType, string? name = null)
     {
         try
         {
-            await using var connection = await Connection.OpenAsync(socket, Name, MaximumMessageSize, cancellationToken).ConfigureAwait(false);
+            await using var connection = await Connection.OpenAsync(socket, isInitiator: false, Name, Identity, MaximumMessageSize, cancellationToken).ConfigureAwait(false);
             await handler(connection, cancellationToken).ConfigureAwait(false);
             await connection.FinishAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
         }
@@ -169,11 +176,11 @@ public sealed class Communicator(ServiceType serviceType, string? name = null)
     {
         ArgumentNullException.ThrowIfNull(peer);
         return peer.Addresses.Count > 0
-            ? Connection.ConnectAsync(peer.Addresses, peer.Port, Name, MaximumMessageSize, cancellationToken)
-            : Connection.ConnectAsync(peer.HostName, peer.Port, Name, MaximumMessageSize, cancellationToken);
+            ? Connection.ConnectAsync(peer.Addresses, peer.Port, Name, Identity, MaximumMessageSize, cancellationToken)
+            : Connection.ConnectAsync(peer.HostName, peer.Port, Name, Identity, MaximumMessageSize, cancellationToken);
     }
 
     /// <summary>Connects to a host name or IP address and port, for peers that Bonjour cannot see.</summary>
     public Task<Connection> ConnectAsync(string host, int port, CancellationToken cancellationToken = default) =>
-        Connection.ConnectAsync(host, port, Name, MaximumMessageSize, cancellationToken);
+        Connection.ConnectAsync(host, port, Name, Identity, MaximumMessageSize, cancellationToken);
 }

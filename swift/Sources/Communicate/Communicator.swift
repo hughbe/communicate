@@ -28,8 +28,12 @@ import Network
 public struct Communicator: Sendable {
     /// The Bonjour service type to publish and browse for.
     public var serviceType: ServiceType
-    /// The name other devices see, in Bonjour and in each connection's hello.
+    /// The name other devices see, in Bonjour and on each connection.
     public var name: String
+    /// The key that proves who this device is on each connection. Pass one from
+    /// ``DeviceIdentity/stored(in:)`` if other devices should recognize this one next time the
+    /// app runs.
+    public var identity: DeviceIdentity
     /// The largest message content this side accepts, in bytes. A connection to a device that
     /// tries to send more fails with ``ProtocolError/messageTooLarge``.
     ///
@@ -46,14 +50,18 @@ public struct Communicator: Sendable {
     ///   - serviceType: The Bonjour service type. Every device that should find this one
     ///     must use the same type.
     ///   - name: The name other devices see. Defaults to this computer's network name.
+    ///   - identity: The key that proves who this device is. The default is a new one, which
+    ///     other devices can't recognize after the app quits.
     ///   - maximumMessageSize: The largest message content this side accepts, in bytes.
     public init(
         serviceType: ServiceType,
         name: String = Communicator.defaultName,
+        identity: DeviceIdentity = DeviceIdentity(),
         maximumMessageSize: Int = Communicator.defaultMaximumMessageSize
     ) {
         self.serviceType = serviceType
         self.name = name
+        self.identity = identity
         self.maximumMessageSize = maximumMessageSize
     }
 
@@ -118,7 +126,13 @@ public struct Communicator: Sendable {
             }
         }
         try await listener.run { channel in
-            let connection = Connection(channel, localName: name, maximumMessageSize: maximumMessageSize)
+            let connection = Connection(
+                channel,
+                role: .responder,
+                localName: name,
+                identity: identity,
+                maximumMessageSize: maximumMessageSize
+            )
             do {
                 try await handler(connection)
                 await connection.finish()
@@ -167,13 +181,13 @@ public struct Communicator: Sendable {
     /// The connection starts to open straight away. You can send at once, and the message waits
     /// until the connection is ready.
     public func connect(to peer: Peer) -> Connection {
-        Connection(to: peer.endpoint, localName: name, maximumMessageSize: maximumMessageSize)
+        Connection(to: peer.endpoint, localName: name, identity: identity, maximumMessageSize: maximumMessageSize)
     }
 
     /// Creates a connection to a host name or IP address and port, for peers that Bonjour
     /// cannot see.
     public func connect(host: String, port: UInt16) -> Connection {
-        Connection(host: host, port: port, localName: name, maximumMessageSize: maximumMessageSize)
+        Connection(host: host, port: port, localName: name, identity: identity, maximumMessageSize: maximumMessageSize)
     }
 }
 

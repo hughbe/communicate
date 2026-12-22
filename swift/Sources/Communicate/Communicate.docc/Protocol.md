@@ -1,6 +1,6 @@
 # Protocol
 
-The bytes that Communicate devices exchange, in version 2 of the protocol.
+The bytes that Communicate devices exchange, in version 3 of the protocol.
 
 @Metadata {
     @PageKind(article)
@@ -8,12 +8,12 @@ The bytes that Communicate devices exchange, in version 2 of the protocol.
 
 ## Overview
 
-The Swift package and the .NET library in the repository's `windows` folder both implement
+The Swift package and the .NET library in the repository's `dotnet` folder both implement
 this protocol, and any other implementation that follows it can talk to them.
 ``WireProtocol`` is the Swift implementation.
 
-Version 2 replaces the formats used by the 2015 Objective-C and C# libraries. Those two
-formats were not compatible with each other, and neither is compatible with version 2.
+Version 3 encrypts every connection. It isn't compatible with version 2, which had no
+encryption, or with the formats of the 2015 Objective-C and C# libraries.
 
 ### Connection lifecycle
 
@@ -21,14 +21,16 @@ formats were not compatible with each other, and neither is compatible with vers
    (DNS-SD).
 2. A device that wants to connect browses for the service, resolves it, and opens a TCP
    connection.
-3. Each side sends a `hello` frame that names the protocol version and the device.
-4. Either side sends messages at any time. A message is a `header` frame followed by zero
-   or more `chunk` frames.
-5. A side that has nothing more to send writes a `goodbye` frame. Once both sides have said
+3. Each side sends a `hello` frame that names the protocol version.
+4. The two sides exchange three `handshake` frames. These agree on new encryption keys, prove
+   each side's identity, and tell each side the other's name.
+5. Either side sends messages at any time, encrypted. A message is a `header` frame followed by
+   zero or more `chunk` frames.
+6. A side that has nothing more to send writes a `goodbye` frame. Once both sides have said
    goodbye, each shuts down its half of the TCP connection.
 
-The protocol is symmetric. After the TCP connection opens, there is no difference between the
-side that listened and the side that connected.
+In the handshake, the side that opened the TCP connection is the *initiator* and the side that
+accepted it is the *responder*. After the handshake there is no difference between them.
 
 ### Discovery
 
@@ -43,7 +45,7 @@ Info.plist and give an `NSLocalNetworkUsageDescription`.
 
 ### Frames
 
-Everything sent on the connection is a frame:
+Hellos, handshake messages and everything that is encrypted are frames:
 
 ```
  byte 0   bytes 1-4        bytes 5 onwards
@@ -57,33 +59,36 @@ Everything sent on the connection is a frame:
   the bytes of the value only.
 - **value** follows immediately. Frames are written back to back with nothing between them.
 
-| Type | Name    | Value                                                  |
-|------|---------|--------------------------------------------------------|
-| 1    | hello   | JSON object (see Hello below)                      |
-| 2    | header  | JSON object (see Header below)                    |
-| 3    | chunk   | 4-byte message ID, then content bytes (see Chunk below) |
-| 4    | goodbye | Empty                                                  |
+| Type | Name      | Value                                                   |
+|------|-----------|---------------------------------------------------------|
+| 1    | hello     | JSON object (see Hello below)                           |
+| 2    | header    | JSON object (see Header below)                          |
+| 3    | chunk     | 4-byte message ID, then content bytes (see Chunk below) |
+| 4    | goodbye   | Empty                                                   |
+| 5    | handshake | One handshake message (see Handshake below)             |
+
+Hello and handshake frames are sent as they are, and only before the encryption starts. Header,
+chunk and goodbye frames are sent only inside encrypted records.
 
 A receiver that reads a frame type it does not know must close the connection.
 
 All JSON in the protocol is UTF-8. Senders write object keys in sorted order and do not add
 whitespace, which makes the bytes predictable for tests. Receivers must accept any valid JSON
-and must ignore keys they do not know, so later revisions of version 2 can add optional keys.
+and must ignore keys they do not know, so later revisions of version 3 can add optional keys.
 
 ### Hello
 
 The first frame each side sends is a hello. Neither side waits for the other's hello before
-sending its own, and a side may send messages straight after its hello.
+sending its own.
 
 ```json
-{"name":"Kitchen iPad","protocolName":"communicate","version":2}
+{"protocolName":"communicate","version":3}
 ```
 
 | Key            | Type    | Meaning                                         |
 |----------------|---------|-------------------------------------------------|
 | `protocolName` | string  | Always `"communicate"`.                         |
-| `version`      | integer | Always `2` for this version of the protocol.    |
-| `name`         | string  | The sender's name, for showing to users.        |
+| `version`      | integer | Always `3` for this version of the protocol.    |
 
 A receiver must close the connection if:
 
@@ -91,6 +96,92 @@ A receiver must close the connection if:
 - `protocolName` is not `"communicate"`,
 - `version` is not a version it supports, or
 - a second hello arrives.
+
+### Handshake
+
+The handshake is `Noise_XXhfs_P256+MLKEM768_AESGCM_SHA256`. It is the XX pattern of the
+[Noise Protocol Framework](https://noiseprotocol.org/noise.html), revision 34, with the
+framework's [hybrid forward secrecy](https://github.com/noiseprotocol/noise_hfs_spec) extension:
+
+```
+-> e, e1
+<- e, ee, ekem1, s, es
+-> s, se
+```
+
+Those documents define the calculations. This protocol fills in these details:
+
+| Part | Value |
+|------|-------|
+| Prologue | The ASCII text `communicate 3` |
+| Elliptic curve | P-256. Public keys are in the 65-byte uncompressed X9.63 form, and a shared secret is the 32-byte x-coordinate. |
+| Key encapsulation | ML-KEM-768 ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)). Public keys are 1184 bytes and ciphertexts are 1088 bytes. |
+| Cipher | AES-256-GCM with 16-byte tags. The nonce is 4 zero bytes and then the 8-byte big-endian counter. |
+| Hash | SHA-256. The protocol name is longer than 32 bytes, so the handshake starts from its hash. |
+
+Each message is the value of one handshake frame:
+
+| Message | From      | Contents                                                           | Payload |
+|---------|-----------|--------------------------------------------------------------------|---------|
+| 1       | Initiator | `e` (65 bytes), `e1` (1184 bytes)                                  | Empty |
+| 2       | Responder | `e` (65), `ekem1` ciphertext (1088 + 16), identity (65 + 16)       | Introduction |
+| 3       | Initiator | Identity (65 + 16)                                                 | Introduction |
+
+The payloads of messages 2 and 3 are encrypted JSON objects that introduce the sender:
+
+```json
+{"name":"Kitchen iPad"}
+```
+
+The initiator sends message 1 straight after its hello.
+
+The keys `e` and `e1` are new for every connection. The identity key `s` belongs to the device,
+which keeps it so that others can recognize the device later. An app that doesn't need that can
+use a new one each time.
+
+A receiver must close the connection if a public key is not valid or if anything in the
+handshake can't be decrypted. Both implementations also close it if the handshake takes more than
+10 seconds.
+
+#### What the handshake protects
+
+- Someone who watches the connection can't read the messages or learn the devices' names or
+  identities. They can see the devices' addresses, the two hellos, and the size and timing of
+  what is sent. Bonjour separately announces the name of a device that accepts connections.
+- Changes, repeats, gaps and reordering of anything encrypted are detected.
+- Recording a connection and later stealing a device's identity key doesn't help to read it.
+- The keys depend on both P-256 and ML-KEM. Someone who records a connection now would have to
+  break both to read it later, so a quantum computer that breaks P-256 is not enough.
+- Identities are proved with P-256 only. An attacker who already has such a quantum computer
+  while the devices are connecting could pretend to be one of them.
+- The handshake proves *which key* the other device has, and doesn't say whose device it is. An
+  app must check that itself, with an identity it saved or with a code, as described in
+  Checking a code below. An app that skips this can be connected to an attacker's device.
+
+### Records
+
+After the handshake, each side has one key for sending and one for receiving. The initiator
+sends with the first of the two keys that the framework's `Split()` returns, and the responder
+with the second.
+
+Everything after that is a sequence of records:
+
+```
+ bytes 0-1        bytes 2 onwards
++----------------+-------------------------------+
+|     length     |  ciphertext and 16-byte tag   |
++----------------+-------------------------------+
+```
+
+The length is an unsigned 16-bit integer in network byte order (big-endian). It counts the
+bytes that follow, including the tag, so a record holds at most 65519 bytes of content. Each
+direction counts its records from 0 and uses the count in the nonce. There is no additional
+authenticated data.
+
+The contents of the records, joined together in order, are the frames. A record can hold part of
+a frame, one frame or several. Both implementations start a new record for each frame.
+
+Keys are used for the whole connection and are not replaced while it is open.
 
 ### Messages
 
@@ -158,8 +249,8 @@ A receiver must close the connection if:
 - a chunk arrives for an ID that has no header,
 - a header arrives with an ID that is still in progress,
 - a message's chunks carry more than `length` bytes, or
-- a frame is larger than the receiver accepts. Both implementations accept hello and header
-  values of up to 1 MiB and chunk values of up to 16 MiB plus the 4-byte message ID, or
+- a frame is larger than the receiver accepts. Both implementations accept hello and
+  handshake values of up to 65535 bytes, header values of up to 1 MiB and chunk values of up to 16 MiB plus the 4-byte message ID, or
 - a header asks for more content than the receiver is willing to accept. The Swift
   implementation accepts up to 4 GiB by default, and the .NET implementation accepts just
   under 2 GiB, the largest array .NET can allocate.
@@ -186,32 +277,97 @@ connection was lost, or the other side stopped without closing it properly.
 
 ### Worked example
 
-Device "A" connects, sends the text `Hi`, and says goodbye. These are the exact bytes it
-writes, as checked by the `pinnedBytes` test in `swift/Tests/CommunicateTests/WireProtocolTests.swift`
-and the `A_connection_writes_exactly_the_documented_bytes` test in the .NET library:
+Device "A" connects to device "B", sends the text `Hi`, and says goodbye. This is everything it
+writes:
 
 ```
-01 00 00 00 35                      hello, 53 bytes
-{"name":"A","protocolName":"communicate","version":2}
+01 00 00 00 2a                      hello, 42 bytes
+{"protocolName":"communicate","version":3}
 
-02 00 00 00 3a                      header, 58 bytes
-{"contentType":"public.utf8-plain-text","id":1,"length":2}
+05 00 00 04 e1                      handshake message 1, 1249 bytes
+e (65 bytes), e1 (1184 bytes)
 
-03 00 00 00 06                      chunk, 6 bytes
-00 00 00 01                         message 1
-48 69                               "Hi"
+05 00 00 00 6d                      handshake message 3, 109 bytes
+identity (81 bytes), {"name":"A"} (28 bytes), both encrypted
 
-04 00 00 00 00                      goodbye, 0 bytes
+00 4f                               record 0, 79 bytes, which decrypts to:
+  02 00 00 00 3a                      header, 58 bytes
+  {"contentType":"public.utf8-plain-text","id":1,"length":2}
+
+00 1b                               record 1, 27 bytes, which decrypts to:
+  03 00 00 00 06                      chunk, 6 bytes
+  00 00 00 01                         message 1
+  48 69                               "Hi"
+
+00 15                               record 2, 21 bytes, which decrypts to:
+  04 00 00 00 00                      goodbye, 0 bytes
 ```
 
-The whole exchange is 137 bytes. Device "A" shuts down its sending half after it has read the
+The whole exchange is 1548 bytes. Device "A" shuts down its sending half after it has read the
 other device's goodbye.
+
+The keys are normally random, so the encrypted bytes are different each time. The file
+`testdata/encryption.json` has the exact bytes for one fixed set of keys, and the values to
+compare your own implementation with: the handshake messages, the record keys and several code
+exchanges. `scripts/make-test-vectors.py` calculates them separately from the Swift and .NET
+code. The `pinnedBytes` test in `swift/Tests/CommunicateTests/WireProtocolTests.swift` and the
+`A_connection_writes_exactly_the_documented_bytes` test in the .NET library check that a
+connection writes them.
+
+### Checking a code
+
+Two devices that meet for the first time can't tell whether an attacker's device is between them.
+An app can rule that out by showing a short code on one device and asking the user to type it on
+the other. ``CodeExchange`` checks the code without revealing it. An app that remembers
+identities needs this only once for each pair of devices.
+
+The exchange is part of the library and not of the connection. The app sends its four values in
+messages of its own, in this order:
+
+1. The side where the code was typed sends its share.
+2. The side that shows the code sends its share.
+3. The typing side sends its proof.
+4. The showing side checks that proof, and sends its own only if it is right.
+
+The order matters. If the showing side sent its proof first, an attacker could use it to test
+guesses without the showing side noticing. The showing side must count an attempt when the first
+share arrives, and must use a new secret number for each attempt.
+
+The method is [CPace](https://datatracker.ietf.org/doc/draft-irtf-cfrg-cpace/) with the details
+below, which differ from the draft, so its test vectors don't apply. `HMAC(key, data)` is
+HMAC-SHA256, `binding` is the 32-byte handshake hash after message 3, `x(P)` is the 32-byte
+x-coordinate of a point, and `\0` is a zero byte.
+
+```
+seed      = HMAC(binding, "communicate code generator\0" + code in UTF-8)
+G         = the point with an even y-coordinate whose x-coordinate is the first of
+            HMAC(seed, 00), HMAC(seed, 01), ... that is on the curve
+share     = x(secret number * G)
+Z         = x(secret number * the point with the other side's share as its x-coordinate)
+key       = HMAC(binding, "communicate code key\0" + Z + typing share + showing share)
+proofs    = HMAC(key, "entering") for the typing side
+            HMAC(key, "showing")  for the showing side
+```
+
+A side must refuse a share that isn't the x-coordinate of a point on the curve. It should try at
+least 32 values when it looks for `G`, so that the time it takes doesn't depend on the code.
+
+Because `binding` is different for every connection, an attacker who passes the values between
+two connections gets proofs that don't match. Watching an exchange reveals nothing about the
+code, and taking part in one tests a single guess. A six-digit code is therefore enough if the
+showing side allows only a few attempts.
+
+### Changes from version 2
+
+- Every connection is encrypted, and each side proves an identity key.
+- The device's name moved from the hello, which anyone can read, to the encrypted introduction.
+- The handshake frame type was added.
 
 ### Changes from version 1
 
 Version 1 was never a single format. The Objective-C library used a 14-byte prefix with a
 2-byte type, and the C# library used a 16-byte prefix with a 4-byte type. Both used
-little-endian lengths and had no hello. Version 2 differs from both:
+little-endian lengths and had no hello. Version 2 changed this:
 
 - Every connection starts with a hello that names the protocol and version.
 - Content is labelled with a uniform type identifier instead of a numeric type.

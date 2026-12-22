@@ -2,17 +2,22 @@ import Foundation
 import Network
 import UniformTypeIdentifiers
 
-/// The Communicate protocol, version 2.
+/// The Communicate protocol, version 3.
 ///
 /// <doc:Protocol> is the full specification, with byte diagrams and a worked example. This
-/// type implements it. You only need it to write tests or to inspect frames, because
+/// type implements the frames. You only need it to write tests or to inspect frames, because
 /// ``Connection`` and ``Communicator`` handle the protocol for you.
 ///
-/// Connections carry type-length-value frames over TCP. Each frame has a one-byte type, a
-/// four-byte big-endian length, and a value. There are four frame types:
+/// Each frame has a one-byte type, a four-byte big-endian length, and a value. A connection
+/// starts with two kinds of frame that are not encrypted:
 ///
 /// - ``FrameType/hello``: the first frame each side sends. Its value is a JSON ``Hello``
-///   that names the protocol version and the sender.
+///   that names the protocol version.
+/// - ``FrameType/handshake``: carries one of the three messages that agree on encryption keys
+///   and prove each side's ``PublicIdentity``.
+///
+/// Everything after the handshake is encrypted:
+///
 /// - ``FrameType/header``: starts a message. Its value is a JSON ``MessageHeader`` with
 ///   the message's ID, content type, name, metadata and content length.
 /// - ``FrameType/chunk``: carries part of a message's content. Its value is the message
@@ -25,23 +30,35 @@ import UniformTypeIdentifiers
 public enum WireProtocol {
     /// The protocol version this library speaks. A connection to a device that sends a
     /// different version fails with ``ProtocolError/unsupportedVersion(_:)``.
-    public static let version = 2
+    public static let version = 3
 
     /// The largest number of content bytes in one chunk frame.
     public static let chunkSize = 256 * 1024
 
-    /// The largest hello or header frame value a receiver accepts.
+    /// The largest header frame value a receiver accepts.
     public static let maximumHeaderSize = 1 << 20
 
     /// The largest chunk frame value a receiver accepts, including the message ID.
     public static let maximumChunkFrameSize = (16 << 20) + 4
+
+    /// The largest hello or handshake frame value a receiver accepts.
+    public static let maximumHandshakeSize = 65_535
+
+    /// The most frame bytes that fit in one encrypted record.
+    static let maximumRecordContent = 65_535 - NoiseCipher.tagLength
+
+    /// How long a connection waits for the other side to finish the handshake.
+    static let handshakeTimeout = Duration.seconds(10)
+
+    /// Both sides mix this into the handshake, which fails if they disagree about it.
+    static let prologue = Data("communicate \(version)".utf8)
 
     /// The size of the type and length that start every frame.
     public static let framePrefixLength = 5
 
     /// The type byte at the start of each frame.
     public enum FrameType: Int, Sendable {
-        /// Introduces the sender. Always the first frame on a connection.
+        /// Names the protocol. Always the first frame on a connection.
         case hello = 1
         /// Starts a message.
         case header = 2
@@ -49,6 +66,8 @@ public enum WireProtocol {
         case chunk = 3
         /// Says the sender has nothing more to send.
         case goodbye = 4
+        /// Carries a handshake message.
+        case handshake = 5
     }
 
     static func makeEncoder() -> JSONEncoder {
@@ -78,19 +97,48 @@ public enum WireProtocol {
         return frame
     }
 
+    /// The type and length at the start of a frame.
+    struct FramePrefix {
+        var type: FrameType
+        var length: Int
+        private let rawType: UInt8
+
+        /// Reads the prefix at the start of `data`, or returns `nil` if it isn't all there yet. An
+        /// unknown type is reported by ``check()``.
+        init?(_ data: Data) {
+            guard data.count >= framePrefixLength else { return nil }
+            rawType = data[data.startIndex]
+            type = FrameType(rawValue: Int(rawType)) ?? .goodbye
+            length = data.dropFirst().prefix(4).reduce(0) { $0 << 8 | Int($1) }
+        }
+
+        /// Throws if this side doesn't accept such a frame.
+        func check() throws(ProtocolError) {
+            guard type.rawValue == rawType else { throw .unknownFrameType(Int(rawType)) }
+            let limit = switch type {
+            case .hello, .handshake: maximumHandshakeSize
+            case .header, .goodbye: maximumHeaderSize
+            case .chunk: maximumChunkFrameSize
+            }
+            guard length <= limit else { throw .messageTooLarge }
+        }
+    }
+
     /// The first frame each side sends.
     public struct Hello: Codable, Sendable, Hashable {
         /// Always `"communicate"`. Lets a receiver reject connections from other protocols.
         public var protocolName = "communicate"
         /// The sender's protocol version.
         public var version = WireProtocol.version
-        /// The sender's name, such as the device name.
-        public var name: String
 
         /// Creates a hello for this library's protocol version.
-        public init(name: String) {
-            self.name = name
-        }
+        public init() {}
+    }
+
+    /// What each side says about itself inside the handshake, encrypted.
+    struct Introduction: Codable, Sendable {
+        /// The sender's name, such as the device name.
+        var name: String
     }
 
     /// The frame that starts a message.
@@ -144,8 +192,9 @@ public enum WireProtocol {
         try makeEncoder().encode(hello)
     }
 
-    static func decodeHello(_ data: Data) throws(ProtocolError) -> Hello {
-        guard data.count <= maximumHeaderSize, let hello = try? JSONDecoder().decode(Hello.self, from: data) else {
+    /// Checks that a hello comes from the same version of this protocol.
+    static func checkHello(_ data: Data) throws(ProtocolError) {
+        guard let hello = try? JSONDecoder().decode(Hello.self, from: data) else {
             throw .malformedFrame
         }
         guard hello.protocolName == "communicate" else {
@@ -154,7 +203,6 @@ public enum WireProtocol {
         guard hello.version == version else {
             throw .unsupportedVersion(hello.version)
         }
-        return hello
     }
 }
 
@@ -206,7 +254,7 @@ public struct MessageAssembler: Sendable {
         switch type {
         case .hello:
             throw .unexpectedHello
-        case .goodbye:
+        case .goodbye, .handshake:
             throw .malformedFrame
         case .header:
             guard value.count <= WireProtocol.maximumHeaderSize,
@@ -285,6 +333,11 @@ public enum ProtocolError: Error, Sendable, Equatable, LocalizedError {
     case chunkWithoutHeader(UInt32)
     /// The other side's stream ended before it said goodbye.
     case endedWithoutGoodbye
+    /// Something that arrived could not be decrypted. It was changed on the way, or it was
+    /// encrypted with other keys.
+    case decryptionFailed
+    /// The other side didn't finish the handshake in time.
+    case handshakeTimedOut
 
     public var errorDescription: String? {
         switch self {
@@ -298,6 +351,8 @@ public enum ProtocolError: Error, Sendable, Equatable, LocalizedError {
         case .duplicateMessageID(let id): "The other device reused message number \(id) before finishing it."
         case .chunkWithoutHeader(let id): "The other device sent content for message \(id) before starting it."
         case .endedWithoutGoodbye: "The connection ended without the other device saying goodbye."
+        case .decryptionFailed: "The connection was closed because something changed the encrypted data on its way here."
+        case .handshakeTimedOut: "The other device didn’t answer in time."
         }
     }
 }

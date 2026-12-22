@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import Communicate
 
-/// Checks that the Swift package and the .NET library in `windows` talk to each other.
+/// Checks that the Swift package and the .NET library in `dotnet` talk to each other.
 ///
 /// Runs only when `COMMUNICATE_DOTNET_CHAT` is the path of the built .NET sample,
 /// `communicate-chat.dll`. `scripts/test-interop.sh` builds the sample and sets it.

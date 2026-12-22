@@ -1,7 +1,4 @@
-using System.Buffers.Binary;
 using System.Diagnostics;
-using System.Net;
-using System.Net.Sockets;
 using static Communicate.Tests.TestSupport;
 
 namespace Communicate.Tests;
@@ -29,11 +26,7 @@ public class RobustnessTests
     [Fact]
     public async Task Finishing_returns_on_time_when_the_other_side_has_stopped_reading()
     {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var accepting = listener.AcceptSocketAsync();
-        await using var connection = await Connection.ConnectAsync("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port);
-        using var stalled = await accepting;
+        var (connection, stalled) = await ConnectPairAsync();
 
         // Far more than the TCP buffers hold, so sending blocks.
         var sending = connection.SendAsync(Message.FromBytes(new byte[64 << 20]));
@@ -41,7 +34,7 @@ public class RobustnessTests
         var watch = Stopwatch.StartNew();
         await connection.FinishAsync(TimeSpan.FromSeconds(1));
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5));
-        stalled.Close();
+        await stalled.DisposeAsync();
         await Assert.ThrowsAnyAsync<Exception>(() => sending);
     }
 
@@ -58,36 +51,16 @@ public class RobustnessTests
     [Fact]
     public async Task Cancelling_a_send_partway_through_a_frame_closes_the_connection()
     {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var accepting = listener.AcceptSocketAsync();
-        await using var connection = await Connection.ConnectAsync("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port);
-        using var socket = await accepting;
-
+        var (connection, other) = await ConnectPairAsync();
+        await connection.SendAsync(Message.FromText("before"));
         using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => connection.SendAsync(Message.FromBytes(new byte[64 << 20]), cancellation.Token));
 
-        // Every whole frame that was written is intact, and nothing follows the broken one.
-        var sent = new List<byte>();
-        var buffer = new byte[1 << 20];
-        try
-        {
-            int count;
-            while ((count = await socket.ReceiveAsync(buffer).WaitAsync(TimeSpan.FromSeconds(10))) > 0)
-            {
-                sent.AddRange(buffer.AsSpan(0, count));
-            }
-        }
-        catch (SocketException)
-        {
-        }
-        var bytes = sent.ToArray();
-        for (var offset = 0; offset + WireProtocol.FramePrefixLength <= bytes.Length;)
-        {
-            Assert.InRange(bytes[offset], (byte)1, (byte)3);
-            offset += WireProtocol.FramePrefixLength + (int)BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(offset + 1));
-        }
+        // What was sent before is intact, and nothing follows the message that was cut off.
+        Assert.Equal("before", (await other.ReceiveAsync())?.Text);
+        await Assert.ThrowsAnyAsync<Exception>(() => other.ReceiveAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+        await other.DisposeAsync();
         await Assert.ThrowsAnyAsync<Exception>(() => connection.SendAsync(Message.FromText("More")));
     }
 

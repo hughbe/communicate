@@ -69,8 +69,14 @@ public final class CommunicationSession {
     /// - Parameters:
     ///   - serviceType: The Bonjour service type to publish and browse for.
     ///   - name: The name other devices see. Defaults to this computer's network name.
-    public init(serviceType: ServiceType, name: String = Communicator.defaultName) {
-        communicator = Communicator(serviceType: serviceType, name: name)
+    ///   - identity: The key that proves who this device is. The default is a new one, which
+    ///     other devices can't recognize after the app quits.
+    public init(
+        serviceType: ServiceType,
+        name: String = Communicator.defaultName,
+        identity: DeviceIdentity = DeviceIdentity()
+    ) {
+        communicator = Communicator(serviceType: serviceType, name: name, identity: identity)
     }
 
     // MARK: Hosting

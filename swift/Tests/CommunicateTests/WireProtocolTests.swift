@@ -8,23 +8,29 @@ import UniformTypeIdentifiers
 struct WireProtocolTests {
     @Test("A connection writes exactly the documented bytes")
     func pinnedBytes() async throws {
+        let vectors = try EncryptionVectors.load()
+        let expected = Data(hex: vectors.session.initiatorStream)
         let captured = Log<Data>()
         try await withThrowingTaskGroup { group in
             let port = try await startRawServer(in: &group) { channel in
-                captured.append(try await channel.receive(exactly: 137).content)
+                try await channel.send(Data(hex: vectors.session.responderStream))
+                captured.append(try await channel.receive(exactly: expected.count).content)
             }
-            let connection = Connection(host: "127.0.0.1", port: port, localName: "A")
+            let connection = Connection(
+                NetworkConnection(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: port)!)) { WireProtocol.stack() },
+                role: .initiator,
+                localName: "A",
+                identity: try DeviceIdentity(secretRepresentation: Data(hex: vectors.handshake.initiatorIdentity)),
+                maximumMessageSize: 1000,
+                ephemeral: try .init(x963Representation: Data(hex: vectors.handshake.initiatorEphemeral)),
+                kem: vectors.handshake.kem.fixed
+            )
+            #expect(try await connection.opened().name == "B")
             try await connection.send(.text("Hi"))
             await connection.close()
             while captured.values.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
             group.cancelAll()
         }
-
-        let chunk = Data([0, 0, 0, 1]) + Data("Hi".utf8)
-        let expected = rawFrame(1, Data(#"{"name":"A","protocolName":"communicate","version":2}"#.utf8))
-            + rawFrame(2, Data(#"{"contentType":"public.utf8-plain-text","id":1,"length":2}"#.utf8))
-            + rawFrame(3, chunk)
-            + rawFrame(4, Data())
         #expect(captured.values.first == expected)
     }
 
@@ -90,13 +96,13 @@ struct WireProtocolTests {
     @Test("Hellos from other protocols and versions are rejected")
     func helloValidation() throws {
         #expect(throws: ProtocolError.notCommunicate) {
-            try WireProtocol.decodeHello(Data(#"{"protocolName":"other","version":2,"name":"x"}"#.utf8))
+            try WireProtocol.checkHello(Data(#"{"protocolName":"other","version":2}"#.utf8))
         }
         #expect(throws: ProtocolError.unsupportedVersion(1)) {
-            try WireProtocol.decodeHello(Data(#"{"protocolName":"communicate","version":1,"name":"x"}"#.utf8))
+            try WireProtocol.checkHello(Data(#"{"protocolName":"communicate","version":1}"#.utf8))
         }
         #expect(throws: ProtocolError.malformedFrame) {
-            try WireProtocol.decodeHello(Data("nope".utf8))
+            try WireProtocol.checkHello(Data("nope".utf8))
         }
     }
 }

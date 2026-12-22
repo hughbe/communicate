@@ -13,7 +13,7 @@ In Xcode, choose File > Add Package Dependencies and enter the repository URL. I
 `Package.swift` manifest, add:
 
 ```swift
-.package(url: "https://github.com/hughbe/Communicate", branch: "main")
+.package(url: "https://github.com/hughbe/Communicate", branch: "master")
 ```
 
 Then add `Communicate` to your target's dependencies, and `CommunicateUI` as well if you want
@@ -129,8 +129,59 @@ while let message = try await connection.receive(progress: { transfer in
 }
 ```
 
-``Connection/peer`` holds the name the other device introduced itself with, once the first
-call to `receive` has returned or reported progress.
+### Check whose device you reached
+
+Every connection is encrypted, and nobody on the network can read or change what you send. The
+library can't know whether the device at the other end is the one you meant, though. Any device
+can advertise any name.
+
+Each device has a ``DeviceIdentity``, and each connection proves the ``PublicIdentity`` of the
+device at the other end. Keep your app's identity in the keychain, so other devices can
+recognize it the next time it runs:
+
+```swift
+let communicator = Communicator(
+    serviceType: "chat",
+    identity: try DeviceIdentity.stored(in: "com.example.chat")
+)
+let connection = communicator.connect(to: laptop)
+let device = try await connection.opened()
+if trustedDevices.contains(device.identity) {
+    try await connection.send(.text("Something private"))
+}
+```
+
+The first time two devices meet, neither has a saved identity to compare. Show a short random
+code on one device, ask the user to type it on the other, and check it with a ``CodeExchange``.
+On the device where the user typed the code:
+
+```swift
+let exchange = try await connection.codeExchange(code: typedCode, role: .typesCode)
+try await connection.send(.data(exchange.share))
+guard let share = try await connection.receive() else { return }
+let proof = try exchange.proof(for: share.content)
+try await connection.send(.data(proof.value))
+if let reply = try await connection.receive(), proof.matches(reply.content) {
+    trustedDevices.insert(try await connection.opened().identity)
+}
+```
+
+On the device that shows the code:
+
+```swift
+guard let share = try await connection.receive() else { return }
+attemptsLeft -= 1
+let exchange = try await connection.codeExchange(code: shownCode, role: .showsCode)
+let proof = try exchange.proof(for: share.content)
+try await connection.send(.data(exchange.share))
+if let reply = try await connection.receive(), proof.matches(reply.content) {
+    try await connection.send(.data(proof.value))
+    trustedDevices.insert(try await connection.opened().identity)
+}
+```
+
+Allow only a few attempts for each code, and limit how many codes can be tried in total.
+Otherwise a program on the network could reconnect and guess until it finds one.
 
 ### Close the connection
 

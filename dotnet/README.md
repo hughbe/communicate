@@ -2,7 +2,7 @@
 
 This library lets a Windows PC find and talk to devices running Communicate: iPhones, iPads,
 Macs and Apple Vision Pro using the Swift package, and other PCs using this library. It speaks
-version 2 of the [Communicate protocol](../swift/Sources/Communicate/Communicate.docc/Protocol.md).
+version 3 of the [Communicate protocol](../swift/Sources/Communicate/Communicate.docc/Protocol.md).
 
 ```csharp
 using Communicate;
@@ -36,7 +36,10 @@ await foreach (var peers in communicator.BrowseAsync())
 
 ## Requirements
 
-- .NET 8 or later.
+- .NET 11 or later.
+- [BouncyCastle.Cryptography](https://www.nuget.org/packages/BouncyCastle.Cryptography), which
+  NuGet installs with the library. It provides ML-KEM, part of the encryption, on systems where
+  .NET doesn't have it.
 - Windows 10 or later for Bonjour discovery and advertising. The library uses the DNS-SD
   functions built into Windows, so there is nothing else to install.
 
@@ -98,6 +101,37 @@ large messages, call `ReceiveAsync` with an `IProgress<Transfer>`. `ReceiveAsync
 `null` after the other side's goodbye, and throws `ProtocolException` if the other side breaks
 the protocol or disconnects without saying goodbye.
 
+### Checking whose device you reached
+
+Every connection is encrypted, and nobody on the network can read or change what you send. Any
+device can claim any name, though, so check `connection.Peer.Identity` before you send anything
+private. It is a public key that the other device has proved to have.
+
+Save your app's own `DeviceIdentity` so that other devices can recognize it next time. Protect
+it, because anyone who has it can pretend to be this device:
+
+```csharp
+DeviceIdentity identity;
+if (File.Exists(path))
+{
+    identity = DeviceIdentity.FromSecretRepresentation(
+        ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser));
+}
+else
+{
+    identity = new DeviceIdentity();
+    File.WriteAllBytes(path, ProtectedData.Protect(identity.SecretRepresentation, null, DataProtectionScope.CurrentUser));
+}
+var communicator = new Communicator("chat", identity: identity);
+```
+
+`ProtectedData` works on Windows and is in the `System.Security.Cryptography.ProtectedData`
+package.
+
+The first time two devices meet, show a short random code on one, ask the user to type it on the
+other, and check it with `connection.CreateCodeExchange`. The documentation of `CodeExchange`
+lists the steps.
+
 ### Closing
 
 Call `CloseAsync` when this side has nothing more to send. Keep receiving until the other side
@@ -153,4 +187,6 @@ implementations work together. It needs a Mac with both Xcode and the .NET SDK.
 ## What has not been tested
 
 The Bonjour code in `src/Communicate/Discovery` calls Windows APIs, so it has only been
-compiled, not run. Everything else runs in the tests above.
+compiled, not run. .NET's own ML-KEM has not been tested either, because .NET doesn't have it on
+the Mac where the tests were run. The tests used BouncyCastle's. They also check .NET's own on
+computers that have it. Everything else runs in the tests above.

@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 
 namespace Communicate;
 
@@ -11,8 +12,14 @@ namespace Communicate;
 /// </summary>
 /// <remarks>
 /// <para>
-/// A connection has introduced itself to the other side by the time you get it. When this
-/// side has nothing more to send, call <see cref="CloseAsync(CancellationToken)"/>, keep
+/// Everything sent on a connection is encrypted, and each side has proved its
+/// <see cref="PublicIdentity"/> to the other by the time you get it. Encryption doesn't tell you
+/// whose device you reached, so before you send anything private, compare
+/// <see cref="RemoteDevice.Identity"/> of <see cref="Peer"/> with one you saved, or use a
+/// <see cref="CodeExchange"/>.
+/// </para>
+/// <para>
+/// When this side has nothing more to send, call <see cref="CloseAsync(CancellationToken)"/>, keep
 /// receiving until <see cref="ReceiveAsync(IProgress{Transfer}?, CancellationToken)"/> returns
 /// <see langword="null"/>, then call <see cref="FinishAsync(TimeSpan?, CancellationToken)"/>
 /// and dispose the connection. A <see cref="Communicator.PublishAsync"/> handler only needs to
@@ -36,10 +43,18 @@ public sealed class Connection : IAsyncDisposable
 {
     private readonly Socket socket;
     private readonly NetworkStream stream;
+    private readonly BufferedStream reader;
     private readonly SemaphoreSlim writeLock = new(1, 1);
     private readonly SemaphoreSlim readLock = new(1, 1);
     private readonly MessageAssembler assembler;
-    private readonly byte[] prefix = new byte[WireProtocol.FramePrefixLength];
+    private readonly byte[] record = new byte[2 + ushort.MaxValue];
+    /// <summary>Decrypted bytes that haven't been read as frames yet are between the two offsets.</summary>
+    private byte[] decrypted = new byte[WireProtocol.ChunkSize + ushort.MaxValue];
+    private int decryptedStart;
+    private int decryptedEnd;
+    private NoiseCipher? sending;
+    private NoiseCipher? receiving;
+    private byte[] binding = [];
     private readonly object closingLock = new();
     private int lastMessageId;
     private bool sentGoodbye;
@@ -58,6 +73,8 @@ public sealed class Connection : IAsyncDisposable
         assembler = new MessageAssembler { MaximumContentLength = maximumMessageSize };
         this.socket = socket;
         stream = new NetworkStream(socket, ownsSocket: true);
+        // For reading only. Writes go straight to the socket.
+        reader = new BufferedStream(stream, 128 * 1024);
         LocalName = localName;
         RemoteEndPoint = socket.RemoteEndPoint;
     }
@@ -68,22 +85,21 @@ public sealed class Connection : IAsyncDisposable
     /// <summary>The address of the other side.</summary>
     public EndPoint? RemoteEndPoint { get; }
 
-    /// <summary>
-    /// How the other side introduced itself. <see langword="null"/> until the first call to
-    /// <see cref="ReceiveAsync(IProgress{Transfer}?, CancellationToken)"/> reads its hello.
-    /// </summary>
-    public Hello? Peer { get; private set; }
+    /// <summary>The device at the other end.</summary>
+    public RemoteDevice Peer { get; private set; } = null!;
 
     /// <summary>Connects to a host name or IP address and port.</summary>
     /// <param name="host">The other device's host name or IP address.</param>
     /// <param name="port">The port the other device listens on.</param>
     /// <param name="localName">The name the other side sees for this device. Defaults to the computer name.</param>
+    /// <param name="identity">The key that proves who this device is. The default is a new one, which the other side can't recognize next time.</param>
     /// <param name="maximumMessageSize">The largest message content this side accepts, in bytes.</param>
     /// <param name="cancellationToken">Cancels connecting.</param>
     public static async Task<Connection> ConnectAsync(
         string host,
         int port,
         string? localName = null,
+        DeviceIdentity? identity = null,
         long maximumMessageSize = MessageAssembler.DefaultMaximumContentLength,
         CancellationToken cancellationToken = default)
     {
@@ -91,7 +107,7 @@ public sealed class Connection : IAsyncDisposable
         try
         {
             await socket.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
-            return await OpenAsync(socket, localName ?? Communicator.DefaultName, maximumMessageSize, cancellationToken).ConfigureAwait(false);
+            return await OpenAsync(socket, isInitiator: true, localName ?? Communicator.DefaultName, identity ?? new DeviceIdentity(), maximumMessageSize, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
@@ -104,12 +120,14 @@ public sealed class Connection : IAsyncDisposable
     /// <param name="addresses">The other device's IP addresses.</param>
     /// <param name="port">The port the other device listens on.</param>
     /// <param name="localName">The name the other side sees for this device. Defaults to the computer name.</param>
+    /// <param name="identity">The key that proves who this device is. The default is a new one, which the other side can't recognize next time.</param>
     /// <param name="maximumMessageSize">The largest message content this side accepts, in bytes.</param>
     /// <param name="cancellationToken">Cancels connecting.</param>
     public static async Task<Connection> ConnectAsync(
         IReadOnlyList<IPAddress> addresses,
         int port,
         string? localName = null,
+        DeviceIdentity? identity = null,
         long maximumMessageSize = MessageAssembler.DefaultMaximumContentLength,
         CancellationToken cancellationToken = default)
     {
@@ -117,7 +135,7 @@ public sealed class Connection : IAsyncDisposable
         try
         {
             await socket.ConnectAsync(addresses.ToArray(), port, cancellationToken).ConfigureAwait(false);
-            return await OpenAsync(socket, localName ?? Communicator.DefaultName, maximumMessageSize, cancellationToken).ConfigureAwait(false);
+            return await OpenAsync(socket, isInitiator: true, localName ?? Communicator.DefaultName, identity ?? new DeviceIdentity(), maximumMessageSize, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
@@ -126,12 +144,103 @@ public sealed class Connection : IAsyncDisposable
         }
     }
 
-    /// <summary>Wraps a connected socket and sends this side's hello.</summary>
-    internal static async Task<Connection> OpenAsync(Socket socket, string localName, long maximumMessageSize, CancellationToken cancellationToken)
+    /// <summary>Wraps a connected socket and runs the handshake.</summary>
+    internal static async Task<Connection> OpenAsync(
+        Socket socket,
+        bool isInitiator,
+        string localName,
+        DeviceIdentity identity,
+        long maximumMessageSize,
+        CancellationToken cancellationToken,
+        byte[]? ephemeral = null,
+        byte[]? kemSeed = null)
     {
         var connection = new Connection(socket, localName, maximumMessageSize);
-        await connection.SendFrameAsync(FrameType.Hello, WireProtocol.EncodeHello(new Hello(localName)), cancellationToken).ConfigureAwait(false);
-        return connection;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(WireProtocol.HandshakeTimeout);
+        using var handshake = new NoiseHandshake(isInitiator, identity, WireProtocol.Prologue, ephemeral, kemSeed);
+        try
+        {
+            await connection.ShakeHandsAsync(handshake, isInitiator, timeout.Token).ConfigureAwait(false);
+            return connection;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw new ProtocolException(ProtocolError.HandshakeTimedOut);
+        }
+        catch
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>Exchanges hellos, runs the handshake and sets up the keys for the rest of the connection.</summary>
+    private async Task ShakeHandsAsync(NoiseHandshake handshake, bool isInitiator, CancellationToken cancellationToken)
+    {
+        var introduction = JsonSerializer.SerializeToUtf8Bytes(new Introduction(LocalName), ProtocolJsonContext.Default.Introduction);
+        var hello = WireProtocol.EncodeFrame(FrameType.Hello, WireProtocol.EncodeHello(new Hello()));
+        byte[] opening = isInitiator ? [.. hello, .. WireProtocol.EncodeFrame(FrameType.Handshake, handshake.WriteFirst())] : hello;
+        await stream.WriteAsync(opening, cancellationToken).ConfigureAwait(false);
+        WireProtocol.CheckHello(await ReadPlainFrameAsync(FrameType.Hello, ProtocolError.MissingHello, cancellationToken).ConfigureAwait(false));
+
+        byte[] remoteIntroduction;
+        if (isInitiator)
+        {
+            remoteIntroduction = handshake.ReadSecond(await ReadHandshakeAsync().ConfigureAwait(false));
+            await stream.WriteAsync(WireProtocol.EncodeFrame(FrameType.Handshake, handshake.WriteThird(introduction)), cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            handshake.ReadFirst(await ReadHandshakeAsync().ConfigureAwait(false));
+            await stream.WriteAsync(WireProtocol.EncodeFrame(FrameType.Handshake, handshake.WriteSecond(introduction)), cancellationToken).ConfigureAwait(false);
+            remoteIntroduction = handshake.ReadThird(await ReadHandshakeAsync().ConfigureAwait(false));
+        }
+
+        string? name;
+        try
+        {
+            name = JsonSerializer.Deserialize(remoteIntroduction, ProtocolJsonContext.Default.Introduction)?.Name;
+        }
+        catch (JsonException)
+        {
+            name = null;
+        }
+        Peer = new RemoteDevice(name ?? throw new ProtocolException(ProtocolError.MalformedFrame), handshake.RemoteIdentity!);
+        binding = handshake.Binding;
+        var (sendingKey, receivingKey) = handshake.Finish();
+        sending = new NoiseCipher(sendingKey);
+        receiving = new NoiseCipher(receivingKey);
+
+        Task<byte[]> ReadHandshakeAsync() => ReadPlainFrameAsync(FrameType.Handshake, ProtocolError.MalformedFrame, cancellationToken);
+    }
+
+    /// <summary>Reads one frame that isn't encrypted and must have the given type.</summary>
+    private async Task<byte[]> ReadPlainFrameAsync(FrameType expected, ProtocolError otherwise, CancellationToken cancellationToken)
+    {
+        var prefix = new byte[WireProtocol.FramePrefixLength];
+        await ReadExactlyAsync(prefix, cancellationToken).ConfigureAwait(false);
+        var (type, length) = WireProtocol.ReadFramePrefix(prefix);
+        if (type != expected)
+        {
+            throw new ProtocolException(otherwise);
+        }
+        var value = new byte[length];
+        await ReadExactlyAsync(value, cancellationToken).ConfigureAwait(false);
+        return value;
+    }
+
+    /// <summary>
+    /// Starts to check a code that the user copies from one device to the other. The exchange works
+    /// only with the device at the other end of this connection.
+    /// </summary>
+    /// <param name="code">The code that this device shows, or that the user typed on it.</param>
+    /// <param name="role">Whether the user typed the code on this device or reads it from here.</param>
+    public CodeExchange CreateCodeExchange(string code, CodeExchangeRole role)
+    {
+        ArgumentNullException.ThrowIfNull(code);
+        return new CodeExchange(code, role, binding);
     }
 
     // Sending
@@ -216,7 +325,7 @@ public sealed class Connection : IAsyncDisposable
             {
             }
             var discard = new byte[16 * 1024];
-            while (await stream.ReadAsync(discard, timeoutSource.Token).ConfigureAwait(false) > 0)
+            while (await reader.ReadAsync(discard, timeoutSource.Token).ConfigureAwait(false) > 0)
             {
             }
         }
@@ -251,28 +360,51 @@ public sealed class Connection : IAsyncDisposable
 
     private async Task SendFrameAsync(FrameType type, ReadOnlyMemory<byte> value, CancellationToken cancellationToken)
     {
-        var framePrefix = new byte[WireProtocol.FramePrefixLength];
-        WireProtocol.WriteFramePrefix(framePrefix, type, value.Length);
+        // Records are numbered, so they must be written in the order they are encrypted.
         await writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var length = WireProtocol.FramePrefixLength + value.Length;
+        var records = ArrayPool<byte>.Shared.Rent(length + (((length / WireProtocol.MaximumRecordContent) + 1) * (2 + NoiseCipher.TagLength)));
         try
         {
-            await stream.WriteAsync(framePrefix, cancellationToken).ConfigureAwait(false);
-            if (!value.IsEmpty)
-            {
-                await stream.WriteAsync(value, cancellationToken).ConfigureAwait(false);
-            }
+            var count = EncryptFrame(type, value.Span, records);
+            await stream.WriteAsync(records.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
-            // Part of the frame may have been written. Anything sent after it would be read as
-            // the rest of this frame.
+            // Part of a record may have been written. The other side couldn't decrypt anything
+            // sent after it.
             socket.Dispose();
             throw;
         }
         finally
         {
+            ArrayPool<byte>.Shared.Return(records);
             writeLock.Release();
         }
+    }
+
+    /// <summary>
+    /// Encrypts a frame as records, each with a two-byte length, and returns the number of bytes
+    /// written to <paramref name="destination"/>.
+    /// </summary>
+    private int EncryptFrame(FrameType type, ReadOnlySpan<byte> value, Span<byte> destination)
+    {
+        var frame = ArrayPool<byte>.Shared.Rent(WireProtocol.FramePrefixLength + value.Length);
+        WireProtocol.WriteFramePrefix(frame, type, value.Length);
+        value.CopyTo(frame.AsSpan(WireProtocol.FramePrefixLength));
+        ReadOnlySpan<byte> remaining = frame.AsSpan(0, WireProtocol.FramePrefixLength + value.Length);
+        var written = 0;
+        while (!remaining.IsEmpty)
+        {
+            var part = remaining[..Math.Min(remaining.Length, WireProtocol.MaximumRecordContent)];
+            var sealedLength = part.Length + NoiseCipher.TagLength;
+            BinaryPrimitives.WriteUInt16BigEndian(destination[written..], (ushort)sealedLength);
+            sending!.Seal(part, destination.Slice(written + 2, sealedLength));
+            written += 2 + sealedLength;
+            remaining = remaining[part.Length..];
+        }
+        ArrayPool<byte>.Shared.Return(frame);
+        return written;
     }
 
     // Receiving
@@ -291,45 +423,27 @@ public sealed class Connection : IAsyncDisposable
         {
             while (!ReceivedGoodbye)
             {
-                await ReadExactlyAsync(prefix, cancellationToken).ConfigureAwait(false);
-                var typeByte = prefix[0];
-                var length = BinaryPrimitives.ReadUInt32BigEndian(prefix.AsSpan(1));
-                if (!Enum.IsDefined((FrameType)typeByte))
+                await DecryptAtLeastAsync(WireProtocol.FramePrefixLength, cancellationToken).ConfigureAwait(false);
+                var (type, length) = WireProtocol.ReadFramePrefix(decrypted.AsSpan(decryptedStart));
+                await DecryptAtLeastAsync(WireProtocol.FramePrefixLength + length, cancellationToken).ConfigureAwait(false);
+                var start = decryptedStart + WireProtocol.FramePrefixLength;
+                decryptedStart = start + length;
+                if (type == FrameType.Goodbye)
                 {
-                    throw new ProtocolException(ProtocolError.UnknownFrameType, typeByte);
-                }
-                var type = (FrameType)typeByte;
-                var limit = type == FrameType.Chunk ? WireProtocol.MaximumChunkSize : WireProtocol.MaximumHeaderSize;
-                if (length > limit)
-                {
-                    throw new ProtocolException(ProtocolError.MessageTooLarge);
-                }
-
-                var value = ArrayPool<byte>.Shared.Rent((int)length);
-                try
-                {
-                    await ReadExactlyAsync(value.AsMemory(0, (int)length), cancellationToken).ConfigureAwait(false);
-                    if (type == FrameType.Goodbye && Peer is not null)
+                    lock (closingLock)
                     {
-                        lock (closingLock)
-                        {
-                            receivedGoodbye = true;
-                        }
-                        ShutDownSendingIfDone();
-                        break;
+                        receivedGoodbye = true;
                     }
-                    if (HandleFrame(type, value.AsSpan(0, (int)length), out var transfer) is { } message)
-                    {
-                        return message;
-                    }
-                    if (transfer is not null)
-                    {
-                        progress?.Report(transfer);
-                    }
+                    ShutDownSendingIfDone();
+                    break;
                 }
-                finally
+                if (assembler.Add(type, decrypted.AsSpan(start, length), out var transfer) is { } message)
                 {
-                    ArrayPool<byte>.Shared.Return(value);
+                    return message;
+                }
+                if (transfer is not null)
+                {
+                    progress?.Report(transfer);
                 }
             }
             return null;
@@ -341,20 +455,34 @@ public sealed class Connection : IAsyncDisposable
     }
 
     /// <summary>
-    /// Handles one frame. Returns a message when the frame completes one, and otherwise sets
-    /// <paramref name="transfer"/> when a message made progress.
+    /// Reads and decrypts records until at least <paramref name="count"/> decrypted bytes are waiting.
     /// </summary>
-    private Message? HandleFrame(FrameType type, ReadOnlySpan<byte> value, out Transfer? transfer)
+    private async Task DecryptAtLeastAsync(int count, CancellationToken cancellationToken)
     {
-        transfer = null;
-        if (Peer is null)
+        while (decryptedEnd - decryptedStart < count)
         {
-            Peer = type == FrameType.Hello
-                ? WireProtocol.DecodeHello(value)
-                : throw new ProtocolException(ProtocolError.MissingHello);
-            return null;
+            await ReadExactlyAsync(record.AsMemory(0, 2), cancellationToken).ConfigureAwait(false);
+            int length = BinaryPrimitives.ReadUInt16BigEndian(record);
+            await ReadExactlyAsync(record.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
+
+            Decrypt(record.AsSpan(0, length), count);
         }
-        return assembler.Add(type, value, out transfer);
+    }
+
+    /// <summary>Adds a record's contents to the decrypted bytes, making room for at least <paramref name="count"/> of them.</summary>
+    private void Decrypt(ReadOnlySpan<byte> encrypted, int count)
+    {
+        var contentLength = Math.Max(0, encrypted.Length - NoiseCipher.TagLength);
+        if (decryptedEnd + contentLength > decrypted.Length)
+        {
+            var waiting = decrypted.AsSpan(decryptedStart, decryptedEnd - decryptedStart);
+            var needed = Math.Max(count, waiting.Length + contentLength) + ushort.MaxValue;
+            var target = needed > decrypted.Length ? new byte[needed] : decrypted;
+            waiting.CopyTo(target);
+            (decrypted, decryptedStart, decryptedEnd) = (target, 0, waiting.Length);
+        }
+        receiving!.Open(encrypted, decrypted.AsSpan(decryptedEnd, contentLength));
+        decryptedEnd += contentLength;
     }
 
     private bool ReceivedGoodbye
@@ -381,7 +509,7 @@ public sealed class Connection : IAsyncDisposable
     {
         try
         {
-            await stream.ReadExactlyAsync(buffer, cancellationToken).ConfigureAwait(false);
+            await reader.ReadExactlyAsync(buffer, cancellationToken).ConfigureAwait(false);
         }
         catch (EndOfStreamException)
         {
@@ -398,8 +526,10 @@ public sealed class Connection : IAsyncDisposable
         await stream.DisposeAsync().ConfigureAwait(false);
         writeLock.Dispose();
         readLock.Dispose();
+        sending?.Dispose();
+        receiving?.Dispose();
     }
 
-    /// <summary>The other side's name if its hello has arrived, otherwise its address.</summary>
-    public override string ToString() => Peer?.Name ?? RemoteEndPoint?.ToString() ?? "Connection";
+    /// <summary>The other side's name.</summary>
+    public override string ToString() => Peer.Name;
 }

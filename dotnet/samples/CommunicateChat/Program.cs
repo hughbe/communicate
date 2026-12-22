@@ -38,7 +38,7 @@ catch (OperationCanceledException)
 {
     return 0;
 }
-catch (Exception exception) when (exception is System.Net.Sockets.SocketException or IOException or ArgumentException or FormatException)
+catch (Exception exception) when (exception is System.Net.Sockets.SocketException or IOException or ProtocolException or ArgumentException or FormatException)
 {
     Console.Error.WriteLine(exception.Message);
     return 1;

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 import Synchronization
@@ -61,4 +62,61 @@ final class Log<Value: Sendable>: Sendable {
     private let storage = Mutex<[Value]>([])
     func append(_ value: Value) { storage.withLock { $0.append(value) } }
     var values: [Value] { storage.withLock { $0 } }
+}
+
+extension Data {
+    /// The bytes that a string of hexadecimal digits stands for.
+    init(hex: String) {
+        self.init(stride(from: 0, to: hex.count, by: 2).map { offset in
+            let start = hex.index(hex.startIndex, offsetBy: offset)
+            return UInt8(hex[start..<hex.index(start, offsetBy: 2)], radix: 16)!
+        })
+    }
+}
+
+/// Reads a file in the repository's `testdata` folder.
+func testData(_ name: String) throws -> Data {
+    let root = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../testdata")
+    return try Data(contentsOf: root.appending(path: name).standardized)
+}
+
+/// The values that `scripts/make-test-vectors.py` calculates.
+struct EncryptionVectors: Decodable {
+    struct KEM: Decodable {
+        var seed, publicKey, ciphertext, sharedSecret: String
+
+        /// Uses these values where a connection would use random ones.
+        var fixed: NoiseKEM {
+            NoiseKEM(
+                makePrivateKey: { try .init(seedRepresentation: Data(hex: seed), publicKey: nil) },
+                encapsulate: { _ in .init(sharedSecret: SymmetricKey(data: Data(hex: sharedSecret)), encapsulated: Data(hex: ciphertext)) }
+            )
+        }
+    }
+
+    struct Handshake: Decodable {
+        var kem: KEM
+        var initiatorIdentity, initiatorEphemeral, responderIdentity, responderEphemeral: String
+        var initiatorPayload, responderPayload: String
+        var messages: [String]
+        var binding, initiatorSendKey, initiatorReceiveKey: String
+    }
+
+    struct Session: Decodable {
+        var initiatorStream, responderStream: String
+        var records: [String]
+    }
+
+    struct Code: Decodable {
+        var code, generator, enteringScalar, showingScalar: String
+        var enteringShare, showingShare, enteringProof, showingProof: String
+    }
+
+    var handshake: Handshake
+    var session: Session
+    var codes: [Code]
+
+    static func load() throws -> EncryptionVectors {
+        try JSONDecoder().decode(EncryptionVectors.self, from: testData("encryption.json"))
+    }
 }
