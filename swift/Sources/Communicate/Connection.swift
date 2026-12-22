@@ -1,10 +1,16 @@
+import CryptoKit
 import Foundation
 import Network
 import Synchronization
 
 /// A connection to another communicator that sends and receives ``Message`` values.
 ///
-/// The connection opens and introduces itself as soon as it is created. When you have nothing
+/// The connection opens as soon as it is created, and everything it sends is encrypted. Each side
+/// proves its ``PublicIdentity`` to the other before any message is sent. Encryption doesn't tell
+/// you whose device you reached, so before you send anything private, compare
+/// ``RemoteDevice/identity`` with one you saved, or use a ``CodeExchange``.
+///
+/// When you have nothing
 /// more to send, call ``close()``, keep receiving until ``receive(progress:)`` returns `nil`,
 /// and then call ``finish(timeout:)``, so that everything you sent reaches the other side
 /// before the connection is released. A ``Communicator/publish(advertise:txtRecord:port:onStateChange:handler:)``
@@ -25,6 +31,21 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     /// The state of a message that has started to arrive.
     public typealias Transfer = MessageAssembler.Transfer
 
+    /// The device at the other end of a connection.
+    public struct RemoteDevice: Sendable, Hashable {
+        /// The name the device gave. Any device can claim any name.
+        public var name: String
+        /// The public key that the device proved to have.
+        public var identity: PublicIdentity
+    }
+
+    /// What the handshake produced.
+    private struct Session: Sendable {
+        var device: RemoteDevice
+        var binding: Data
+        var writer: RecordWriter
+    }
+
     /// A value that identifies this connection for as long as the process runs.
     public let id = UUID()
 
@@ -33,14 +54,24 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     public let stateUpdates: AsyncStream<State>
 
     private let channel: NetworkConnection<TCP>
-    private let introduction: Task<Void, any Error>
+    private let opening: Task<Session, any Error>
     private let nextMessageID = Mutex<UInt32>(1)
     private let closing = Mutex(ClosingState())
-    private let receiving: Mutex<ReceiveState>
+    private let receiving: ReceivingState
 
     private struct ReceiveState {
-        var peer: WireProtocol.Hello?
+        /// `nil` until the handshake is done.
+        var device: RemoteDevice?
+        var decoder: FrameDecoder?
         var assembler: MessageAssembler
+        /// Whether the other side has shut down its sending half.
+        var reachedEndOfStream = false
+    }
+
+    /// Shares the state between the connection and the task that opens it.
+    private final class ReceivingState: Sendable {
+        let state: Mutex<ReceiveState>
+        init(_ state: sending ReceiveState) { self.state = Mutex(state) }
     }
 
     /// Tracks the goodbye exchange. This side shuts down its sending half once it has both
@@ -59,9 +90,18 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
         }
     }
 
-    init(_ channel: NetworkConnection<TCP>, localName: String, maximumMessageSize: Int) {
+    init(
+        _ channel: NetworkConnection<TCP>,
+        role: NoiseHandshake<NoiseP256>.Role,
+        localName: String,
+        identity: DeviceIdentity,
+        maximumMessageSize: Int,
+        ephemeral: P256.KeyAgreement.PrivateKey = .init(),
+        kem: NoiseKEM = NoiseKEM()
+    ) {
         self.channel = channel
-        receiving = Mutex(ReceiveState(assembler: MessageAssembler(maximumContentLength: maximumMessageSize)))
+        let receiving = ReceivingState(ReceiveState(assembler: MessageAssembler(maximumContentLength: maximumMessageSize)))
+        self.receiving = receiving
         let (stream, continuation) = AsyncStream.makeStream(of: State.self, bufferingPolicy: .bufferingNewest(8))
         stateUpdates = stream
         channel.onStateUpdate { _, state in
@@ -71,11 +111,19 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
             default: break
             }
         }
-        // Sending the hello also opens the connection.
-        introduction = Task {
-            let hello = try WireProtocol.encodeHello(WireProtocol.Hello(name: localName))
-            try await channel.send(WireProtocol.frame(.hello, hello))
+        // Sending the first frame also opens the connection.
+        opening = Task {
+            let (device, keys) = try await Self.shakeHands(on: channel, role: role, localName: localName, identity: identity, ephemeral: ephemeral, kem: kem)
+            receiving.state.withLock {
+                $0.device = device
+                $0.decoder = FrameDecoder(cipher: keys.receiving)
+            }
+            return Session(device: device, binding: keys.binding, writer: RecordWriter(channel: channel, cipher: keys.sending))
         }
+    }
+
+    deinit {
+        opening.cancel()
     }
 
     /// Creates a connection to a network endpoint.
@@ -83,15 +131,20 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     /// - Parameters:
     ///   - endpoint: Where to connect, such as a ``Peer/endpoint``.
     ///   - localName: The name the other side sees for this device.
+    ///   - identity: The key that proves who this device is. The default is a new one, which the
+    ///     other side can't recognize next time.
     ///   - maximumMessageSize: The largest message content this side accepts, in bytes.
     public convenience init(
         to endpoint: NWEndpoint,
         localName: String = Communicator.defaultName,
+        identity: DeviceIdentity = DeviceIdentity(),
         maximumMessageSize: Int = Communicator.defaultMaximumMessageSize
     ) {
         self.init(
             NetworkConnection(to: endpoint) { WireProtocol.stack() },
+            role: .initiator,
             localName: localName,
+            identity: identity,
             maximumMessageSize: maximumMessageSize
         )
     }
@@ -101,12 +154,14 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
         host: String,
         port: UInt16,
         localName: String = Communicator.defaultName,
+        identity: DeviceIdentity = DeviceIdentity(),
         maximumMessageSize: Int = Communicator.defaultMaximumMessageSize
     ) {
         let port = NWEndpoint.Port(rawValue: port) ?? .any
         self.init(
             to: .hostPort(host: NWEndpoint.Host(host), port: port),
             localName: localName,
+            identity: identity,
             maximumMessageSize: maximumMessageSize
         )
     }
@@ -121,15 +176,114 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
         channel.remoteEndpoint
     }
 
-    /// How the other side introduced itself. `nil` until the first call to ``receive(progress:)``
-    /// reads its hello.
-    public var peer: WireProtocol.Hello? {
-        receiving.withLock { $0.peer }
+    /// The device at the other end, or `nil` until the handshake is done. ``opened()`` waits
+    /// for it.
+    public var peer: RemoteDevice? {
+        receiving.state.withLock { $0.device }
     }
 
-    /// The other side's name if its hello has arrived, otherwise its address.
+    /// The other side's name once the handshake is done, otherwise its address.
     public var description: String {
         peer?.name ?? remoteEndpoint.map { "\($0)" } ?? "Connection \(id.uuidString.prefix(8))"
+    }
+
+    // MARK: Opening
+
+    /// Waits until the connection is encrypted, and returns the device at the other end.
+    ///
+    /// You don't have to call it before sending or receiving, which wait in the same way.
+    ///
+    /// - Throws: ``ProtocolError`` if the handshake fails, or an `NWError` if the connection does.
+    @discardableResult
+    public func opened() async throws -> RemoteDevice {
+        try await opening.valueUnlessCancelled.device
+    }
+
+    /// Starts to check a code that the user copies from one device to the other. The exchange
+    /// works only with the device at the other end of this connection.
+    ///
+    /// - Parameters:
+    ///   - code: The code that this device shows, or that the user typed on it.
+    ///   - role: Whether the user typed the code on this device or reads it from here.
+    public func codeExchange(code: String, role: CodeExchange.Role) async throws -> CodeExchange {
+        try CodeExchange(code: code, role: role, binding: await opening.valueUnlessCancelled.binding)
+    }
+
+    /// Exchanges hellos, runs the handshake and returns the keys for the rest of the connection.
+    private static func shakeHands(
+        on channel: NetworkConnection<TCP>,
+        role: NoiseHandshake<NoiseP256>.Role,
+        localName: String,
+        identity: DeviceIdentity,
+        ephemeral: P256.KeyAgreement.PrivateKey,
+        kem: NoiseKEM
+    ) async throws -> (RemoteDevice, NoiseHandshake<NoiseP256>.Result) {
+        let introduction = try WireProtocol.makeEncoder().encode(WireProtocol.Introduction(name: localName))
+        let hello = WireProtocol.frame(.hello, try WireProtocol.makeEncoder().encode(WireProtocol.Hello()))
+        var handshake = NoiseHandshake<NoiseP256>(role: role, identity: identity.key, prologue: WireProtocol.prologue, ephemeral: ephemeral, kem: kem)
+
+        // Sending waits until the connection is open, which has no time limit of its own because
+        // the network may not be available yet. The time limit starts after that.
+        switch role {
+        case .initiator: try await channel.send(hello + WireProtocol.frame(.handshake, try handshake.writeFirst()))
+        case .responder: try await channel.send(hello)
+        }
+
+        return try await withTimeout(WireProtocol.handshakeTimeout) { [handshake] in
+            var handshake = handshake
+            guard case (.hello, let hello) = try await readFrame(from: channel) else { throw ProtocolError.missingHello }
+            try WireProtocol.checkHello(hello)
+
+            func readHandshake() async throws -> Data {
+                guard case (.handshake, let message) = try await readFrame(from: channel) else { throw ProtocolError.malformedFrame }
+                return message
+            }
+            let remoteIntroduction: Data
+            switch role {
+            case .initiator:
+                remoteIntroduction = try handshake.readSecond(await readHandshake())
+                try await channel.send(WireProtocol.frame(.handshake, try handshake.writeThird(payload: introduction)))
+            case .responder:
+                _ = try handshake.readFirst(await readHandshake())
+                try await channel.send(WireProtocol.frame(.handshake, try handshake.writeSecond(payload: introduction)))
+                remoteIntroduction = try handshake.readThird(await readHandshake())
+            }
+            guard let name = try? JSONDecoder().decode(WireProtocol.Introduction.self, from: remoteIntroduction).name,
+                  let key = handshake.remoteIdentity else { throw ProtocolError.malformedFrame }
+            return (RemoteDevice(name: name, identity: PublicIdentity(key: key)), handshake.finish())
+        }
+    }
+
+    private static func withTimeout<Value: Sendable>(
+        _ timeout: Duration,
+        operation: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        try await withThrowingTaskGroup(of: Value.self) { group in
+            group.addTask(operation: operation)
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                throw ProtocolError.handshakeTimedOut
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
+    }
+
+    /// Reads one frame that isn't encrypted.
+    private static func readFrame(from channel: NetworkConnection<TCP>) async throws -> (WireProtocol.FrameType, Data) {
+        let prefix = WireProtocol.FramePrefix(try await readExactly(WireProtocol.framePrefixLength, from: channel))!
+        try prefix.check()
+        return (prefix.type, prefix.length == 0 ? Data() : try await readExactly(prefix.length, from: channel))
+    }
+
+    private static func readExactly(_ count: Int, from channel: NetworkConnection<TCP>) async throws -> Data {
+        let received = try await channel.receive(atLeast: count, atMost: count)
+        guard received.content.count == count else {
+            // A cancelled receive also returns less than was asked for.
+            try Task.checkCancellation()
+            throw ProtocolError.endedWithoutGoodbye
+        }
+        return received.content
     }
 
     // MARK: Sending
@@ -140,20 +294,21 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     /// puts each message back together.
     ///
     /// - Throws: ``ConnectionError/closed`` if ``close()`` was called before all of the message
-    ///   was sent, or an `NWError` if the connection fails.
+    ///   was sent, ``ProtocolError`` if the handshake fails, or an `NWError` if the connection
+    ///   does.
     public func send(_ message: Message) async throws {
         try checkOpenForSending()
-        try await introduction.value
+        let writer = try await opening.valueUnlessCancelled.writer
         let id = nextMessageID.withLock { id in
             defer { id &+= 1 }
             return id
         }
         let header = try WireProtocol.headerFrame(for: message, id: id)
-        try await channel.send(WireProtocol.frame(.header, header))
+        try await writer.send(WireProtocol.frame(.header, header))
         for chunk in WireProtocol.chunkFrames(for: message.content, id: id) {
             try Task.checkCancellation()
             try checkOpenForSending()
-            try await channel.send(WireProtocol.frame(.chunk, chunk))
+            try await writer.send(WireProtocol.frame(.chunk, chunk))
         }
     }
 
@@ -175,15 +330,15 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
             return !state.sentGoodbye
         }
         guard isFirstCall else { return }
-        try? await introduction.value
-        try? await channel.send(WireProtocol.frame(.goodbye, Data()))
-        await sendEndOfStreamIfDone()
+        guard let writer = try? await opening.valueUnlessCancelled.writer else { return }
+        try? await writer.send(WireProtocol.frame(.goodbye, Data()))
+        await sendEndOfStreamIfDone(writer)
     }
 
     /// Shuts down this side's sending half once both sides have said goodbye.
-    private func sendEndOfStreamIfDone() async {
+    private func sendEndOfStreamIfDone(_ writer: RecordWriter) async {
         if closing.withLock({ $0.shouldSendEndOfStream() }) {
-            try? await channel.send(Data(), endOfStream: true)
+            try? await writer.send(Data(), endOfStream: true)
         }
     }
 
@@ -212,7 +367,8 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
 
     /// Reads and discards bytes until the other side ends its stream or the connection fails.
     private func readToEndOfStream() async {
-        while let received = try? await channel.receive(atLeast: 1, atMost: 64 * 1024),
+        while !receiving.state.withLock({ $0.reachedEndOfStream }),
+              let received = try? await channel.receive(atLeast: 1, atMost: 64 * 1024),
               !received.metadata.endOfStream {}
     }
 
@@ -226,28 +382,21 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     /// - Throws: ``ProtocolError`` if the other side breaks the protocol, including when its
     ///   stream ends without a goodbye, or an `NWError` if the connection fails.
     public func receive(progress: (@Sendable (Transfer) -> Void)? = nil) async throws -> Message? {
+        let writer = try await opening.valueUnlessCancelled.writer
         while true {
             if closing.withLock({ $0.receivedGoodbye }) { return nil }
 
             let (type, value) = try await readFrame()
             if type == .goodbye {
                 closing.withLock { $0.receivedGoodbye = true }
-                await sendEndOfStreamIfDone()
+                await sendEndOfStreamIfDone(writer)
                 return nil
             }
 
-            let event = try receiving.withLock { state throws(ProtocolError) -> MessageAssembler.Event? in
-                guard state.peer != nil else {
-                    guard type == .hello else { throw .missingHello }
-                    state.peer = try WireProtocol.decodeHello(value)
-                    return nil
-                }
-                return try state.assembler.add(type: type, value: value)
+            let event = try receiving.state.withLock { state throws(ProtocolError) in
+                try state.assembler.add(type: type, value: value)
             }
-
             switch event {
-            case nil:
-                continue
             case .progress(let transfer):
                 progress?(transfer)
             case .message(let message):
@@ -256,29 +405,23 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
         }
     }
 
-    /// Reads one frame: a one-byte type, a four-byte big-endian length, and the value.
+    /// Reads and decrypts until a whole frame has arrived.
     private func readFrame() async throws -> (WireProtocol.FrameType, Data) {
-        let prefix = try await readExactly(WireProtocol.framePrefixLength)
-        let rawType = Int(prefix[prefix.startIndex])
-        let length = prefix.dropFirst().reduce(0) { $0 << 8 | Int($1) }
-        guard let type = WireProtocol.FrameType(rawValue: rawType) else {
-            throw ProtocolError.unknownFrameType(rawType)
-        }
-        let limit = type == .chunk ? WireProtocol.maximumChunkFrameSize : WireProtocol.maximumHeaderSize
-        guard length <= limit else {
-            throw ProtocolError.messageTooLarge
-        }
-        return (type, length == 0 ? Data() : try await readExactly(length))
-    }
+        while true {
+            let frame = try receiving.state.withLock { state throws(ProtocolError) in try state.decoder?.next() }
+            if let frame { return frame }
 
-    private func readExactly(_ count: Int) async throws -> Data {
-        let received = try await channel.receive(atLeast: count, atMost: count)
-        guard received.content.count == count else {
-            // A cancelled receive also returns less than was asked for.
-            try Task.checkCancellation()
-            throw ProtocolError.endedWithoutGoodbye
+            let received = try await channel.receive(atLeast: 1, atMost: 256 * 1024)
+            guard !received.content.isEmpty else {
+                // A cancelled receive also returns nothing.
+                try Task.checkCancellation()
+                throw ProtocolError.endedWithoutGoodbye
+            }
+            receiving.state.withLock {
+                $0.decoder?.add(received.content)
+                $0.reachedEndOfStream = received.metadata.endOfStream
+            }
         }
-        return received.content
     }
 
     /// The messages that arrive on this connection, ending when the other side says goodbye.

@@ -90,6 +90,43 @@ internal static class TestSupport
         return (await ready.Task, stop, server);
     }
 
+    /// <summary>Two ends of a real connection on this machine, without a communicator.</summary>
+    public static async Task<(Connection Client, Connection Server)> ConnectPairAsync(DeviceIdentity? client = null, DeviceIdentity? server = null)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var connecting = Connection.ConnectAsync("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port, "Client", client);
+        var opening = Connection.OpenAsync(
+            await listener.AcceptSocketAsync(), isInitiator: false, "Server", server ?? new DeviceIdentity(), 1 << 30, CancellationToken.None);
+        return (await connecting, await opening);
+    }
+
+    /// <summary>
+    /// Passes bytes between one client and <paramref name="serverPort"/>, as the network does.
+    /// <paramref name="change"/> gets the bytes that go to the server and returns what to pass on.
+    /// </summary>
+    public static int StartProxy(int serverPort, Func<byte[], byte[]> change)
+    {
+        var (port, _) = StartRawServer(async client =>
+        {
+            using var server = new Socket(SocketType.Stream, ProtocolType.Tcp);
+            await server.ConnectAsync(IPAddress.Loopback, serverPort);
+            await Task.WhenAll(PumpAsync(client, server, change), PumpAsync(server, client, bytes => bytes));
+        });
+        return port;
+
+        static async Task PumpAsync(Socket from, Socket to, Func<byte[], byte[]> change)
+        {
+            var buffer = new byte[1 << 16];
+            int count;
+            while ((count = await from.ReceiveAsync(buffer)) > 0)
+            {
+                await to.SendAsync(change(buffer[..count]));
+            }
+            to.Shutdown(SocketShutdown.Send);
+        }
+    }
+
     /// <summary>Echoes every message back with "echo" added to its metadata, then says goodbye.</summary>
     public static async Task EchoAsync(Connection connection, CancellationToken cancellationToken)
     {

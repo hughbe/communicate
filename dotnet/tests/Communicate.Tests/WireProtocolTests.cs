@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using Communicate.Discovery;
 using static Communicate.Tests.TestSupport;
@@ -10,19 +12,26 @@ public class WireProtocolTests
     [Fact]
     public async Task A_connection_writes_exactly_the_documented_bytes()
     {
+        var vectors = EncryptionVectors.Load();
+        var expected = Convert.FromHexString(vectors.Session.InitiatorStream);
         var (port, server) = StartRawServer(async socket =>
         {
-            var bytes = await ReadExactlyAsync(socket, 137);
-            var expected = Concat(
-                Frame(1, """{"name":"A","protocolName":"communicate","version":2}"""),
-                Frame(2, """{"contentType":"public.utf8-plain-text","id":1,"length":2}"""),
-                Frame(3, [0, 0, 0, 1, (byte)'H', (byte)'i']),
-                Frame(4, []));
-            Assert.Equal(expected, bytes);
-            Assert.Equal(137, bytes.Length);
+            await socket.SendAsync(Convert.FromHexString(vectors.Session.ResponderStream));
+            Assert.Equal(expected, await ReadExactlyAsync(socket, expected.Length));
         });
 
-        await using var connection = await Connection.ConnectAsync("127.0.0.1", port, "A");
+        var client = new Socket(SocketType.Stream, ProtocolType.Tcp);
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        await using var connection = await Connection.OpenAsync(
+            client,
+            isInitiator: true,
+            "A",
+            DeviceIdentity.FromSecretRepresentation(Convert.FromHexString(vectors.Handshake.InitiatorIdentity)),
+            1000,
+            CancellationToken.None,
+            Convert.FromHexString(vectors.Handshake.InitiatorEphemeral),
+            Convert.FromHexString(vectors.Handshake.Kem.Seed));
+        Assert.Equal("B", connection.Peer.Name);
         await connection.SendAsync(Message.FromText("Hi"));
         await connection.CloseAsync();
         await server;
@@ -95,11 +104,11 @@ public class WireProtocolTests
     [Fact]
     public void Hellos_from_other_protocols_and_versions_are_rejected()
     {
-        Assert.Equal(ProtocolError.NotCommunicate, Assert.Throws<ProtocolException>(() => WireProtocol.DecodeHello("""{"protocolName":"other","version":2,"name":"x"}"""u8)).Error);
-        var version = Assert.Throws<ProtocolException>(() => WireProtocol.DecodeHello("""{"protocolName":"communicate","version":1,"name":"x"}"""u8));
+        Assert.Equal(ProtocolError.NotCommunicate, Assert.Throws<ProtocolException>(() => WireProtocol.CheckHello("""{"protocolName":"other","version":2}"""u8)).Error);
+        var version = Assert.Throws<ProtocolException>(() => WireProtocol.CheckHello("""{"protocolName":"communicate","version":1}"""u8));
         Assert.Equal((ProtocolError.UnsupportedVersion, 1L), (version.Error, version.Value));
-        Assert.Equal(ProtocolError.MalformedFrame, Assert.Throws<ProtocolException>(() => WireProtocol.DecodeHello("nope"u8)).Error);
-        Assert.Equal("x", WireProtocol.DecodeHello("""{"version":2,"name":"x","protocolName":"communicate","extra":true}"""u8).Name);
+        Assert.Equal(ProtocolError.MalformedFrame, Assert.Throws<ProtocolException>(() => WireProtocol.CheckHello("nope"u8)).Error);
+        WireProtocol.CheckHello("""{"version":3,"protocolName":"communicate","extra":true}"""u8);
     }
 }
 

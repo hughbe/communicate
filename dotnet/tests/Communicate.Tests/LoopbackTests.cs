@@ -36,7 +36,7 @@ public class LoopbackTests
         Assert.Equal(sent.Select(message => message.Name), received.Select(message => message.Name));
         Assert.All(received, message => Assert.Equal("true", message.Metadata["echo"]));
         Assert.True(progress.Count >= 3);
-        Assert.Equal("Echo", connection.Peer?.Name);
+        Assert.Equal("Echo", connection.Peer.Name);
 
         await connection.CloseAsync();
         Assert.Null(await connection.ReceiveAsync());
@@ -88,11 +88,10 @@ public class LoopbackTests
         using var stop = new CancellationTokenSource();
         var (port, _) = StartRawServer(async socket =>
         {
-            await socket.SendAsync(Frame(1, """{"name":"x","protocolName":"communicate","version":99}"""));
+            await socket.SendAsync(Frame(1, """{"protocolName":"communicate","version":99}"""));
             await Task.Delay(Timeout.Infinite, stop.Token);
         });
-        await using var connection = await Connection.ConnectAsync("127.0.0.1", port);
-        var error = await Assert.ThrowsAsync<ProtocolException>(() => connection.ReceiveAsync());
+        var error = await Assert.ThrowsAsync<ProtocolException>(() => Connection.ConnectAsync("127.0.0.1", port));
         Assert.Equal((ProtocolError.UnsupportedVersion, 99L), (error.Error, error.Value));
         await stop.CancelAsync();
     }
@@ -100,17 +99,19 @@ public class LoopbackTests
     [Fact]
     public async Task A_stream_that_ends_without_a_goodbye_is_an_error()
     {
-        using var stop = new CancellationTokenSource();
-        var (port, _) = StartRawServer(async socket =>
-        {
-            await socket.SendAsync(Frame(1, """{"name":"x","protocolName":"communicate","version":2}"""));
-            socket.Shutdown(System.Net.Sockets.SocketShutdown.Send);
-            await Task.Delay(Timeout.Infinite, stop.Token);
-        });
-        await using var connection = await Connection.ConnectAsync("127.0.0.1", port);
-        var error = await Assert.ThrowsAsync<ProtocolException>(() => connection.ReceiveAsync());
-        Assert.Equal(ProtocolError.EndedWithoutGoodbye, error.Error);
-        await stop.CancelAsync();
+        // During the handshake.
+        var (port, _) = StartRawServer(socket => socket.SendAsync(Frame(1, """{"protocolName":"communicate","version":3}""")));
+        var error = await Assert.ThrowsAnyAsync<Exception>(() => Connection.ConnectAsync("127.0.0.1", port));
+        Assert.True(error is IOException or ProtocolException { Error: ProtocolError.EndedWithoutGoodbye });
+
+        // After a message.
+        var (client, server) = await ConnectPairAsync();
+        await server.SendAsync(Message.FromText("cut off"));
+        await server.DisposeAsync();
+        Assert.Equal("cut off", (await client.ReceiveAsync())?.Text);
+        var ended = await Assert.ThrowsAsync<ProtocolException>(() => client.ReceiveAsync());
+        Assert.Equal(ProtocolError.EndedWithoutGoodbye, ended.Error);
+        await client.DisposeAsync();
     }
 
     [Fact]

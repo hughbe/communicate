@@ -23,6 +23,10 @@ public enum ProtocolError
     ChunkWithoutHeader,
     /// <summary>The other side's stream ended before it said goodbye.</summary>
     EndedWithoutGoodbye,
+    /// <summary>Something that arrived could not be decrypted. It was changed on the way, or it was encrypted with other keys.</summary>
+    DecryptionFailed,
+    /// <summary>The other side didn't finish the handshake in time.</summary>
+    HandshakeTimedOut,
 }
 
 /// <summary>
@@ -59,6 +63,8 @@ public sealed class ProtocolException : Exception
         ProtocolError.DuplicateMessageId => $"The other device reused message number {value} before finishing it.",
         ProtocolError.ChunkWithoutHeader => $"The other device sent content for message {value} before starting it.",
         ProtocolError.EndedWithoutGoodbye => "The connection ended without the other device saying goodbye.",
+        ProtocolError.DecryptionFailed => "The connection was closed because something changed the encrypted data on its way here.",
+        ProtocolError.HandshakeTimedOut => "The other device didn't answer in time.",
         _ => error.ToString(),
     };
 }

@@ -35,9 +35,13 @@ for try await peers in communicator.peers() {
 }
 ```
 
+Every connection is encrypted, with keys that combine an elliptic curve and the post-quantum
+method ML-KEM. Before you send anything private, check whose device you reached, as
+<doc:GettingStarted> describes.
+
 The `CommunicateUI` library builds on this with an observable session object and SwiftUI views.
 
-Devices running the .NET library from the repository's `windows` folder use the same
+Devices running the .NET library from the repository's `dotnet` folder use the same
 <doc:Protocol>, so an iPhone can talk to a Windows PC as easily as to a Mac.
 
 ## Topics
@@ -56,6 +60,15 @@ Devices running the .NET library from the repository's `windows` folder use the 
 - ``Communicator/peers()``
 - ``Communicator/publish(advertise:txtRecord:port:onStateChange:handler:)``
 - ``Communicator/ListenerState``
+
+### Recognizing devices
+
+- ``DeviceIdentity``
+- ``PublicIdentity``
+- ``Connection/RemoteDevice``
+- ``CodeExchange``
+- ``CodeExchangeError``
+- ``KeychainError``
 
 ### Protocol
 

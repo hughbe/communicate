@@ -7,7 +7,7 @@ namespace Communicate;
 /// <summary>The type byte at the start of each frame.</summary>
 public enum FrameType : byte
 {
-    /// <summary>Introduces the sender. Always the first frame on a connection.</summary>
+    /// <summary>Names the protocol. Always the first frame on a connection.</summary>
     Hello = 1,
     /// <summary>Starts a message.</summary>
     Header = 2,
@@ -15,10 +15,12 @@ public enum FrameType : byte
     Chunk = 3,
     /// <summary>Says the sender has nothing more to send.</summary>
     Goodbye = 4,
+    /// <summary>Carries a handshake message.</summary>
+    Handshake = 5,
 }
 
 /// <summary>
-/// Constants and encoding for version 2 of the Communicate protocol.
+/// Constants and encoding for version 3 of the Communicate protocol.
 /// </summary>
 /// <remarks>
 /// <c>swift/Sources/Communicate/Communicate.docc/Protocol.md</c> in the repository is the full
@@ -28,7 +30,7 @@ public enum FrameType : byte
 public static class WireProtocol
 {
     /// <summary>The protocol version this library speaks.</summary>
-    public const int Version = 2;
+    public const int Version = 3;
 
     /// <summary>The protocol name every hello carries.</summary>
     public const string ProtocolName = "communicate";
@@ -36,7 +38,7 @@ public static class WireProtocol
     /// <summary>The largest number of content bytes a sender puts in one chunk frame.</summary>
     public const int ChunkSize = 256 * 1024;
 
-    /// <summary>The largest hello or header frame a receiver accepts.</summary>
+    /// <summary>The largest header frame a receiver accepts.</summary>
     public const int MaximumHeaderSize = 1 << 20;
 
     /// <summary>The largest chunk frame a receiver accepts, including the message ID.</summary>
@@ -45,6 +47,17 @@ public static class WireProtocol
     /// <summary>The size of the type and length that start every frame.</summary>
     public const int FramePrefixLength = 5;
 
+    /// <summary>The largest hello or handshake frame a receiver accepts.</summary>
+    public const int MaximumHandshakeSize = 65_535;
+
+    /// <summary>The most frame bytes that fit in one encrypted record.</summary>
+    internal const int MaximumRecordContent = 65_535 - NoiseCipher.TagLength;
+
+    /// <summary>How long a connection waits for the other side to finish the handshake.</summary>
+    internal static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>Both sides mix this into the handshake, which fails if they disagree about it.</summary>
+    internal static ReadOnlySpan<byte> Prologue => "communicate 3"u8;
 
     /// <summary>Writes a frame's type and big-endian length into <paramref name="destination"/>.</summary>
     public static void WriteFramePrefix(Span<byte> destination, FrameType type, int length)
@@ -86,9 +99,9 @@ public static class WireProtocol
         }
     }
 
-    /// <summary>Decodes and checks the value of a hello frame.</summary>
+    /// <summary>Checks that a hello comes from the same version of this protocol.</summary>
     /// <exception cref="ProtocolException">The value is not a valid hello for this protocol version.</exception>
-    public static Hello DecodeHello(ReadOnlySpan<byte> value)
+    internal static void CheckHello(ReadOnlySpan<byte> value)
     {
         Hello? hello;
         try
@@ -99,7 +112,7 @@ public static class WireProtocol
         {
             throw new ProtocolException(ProtocolError.MalformedFrame);
         }
-        if (hello?.ProtocolName is null || hello.Name is null)
+        if (hello?.ProtocolName is null)
         {
             throw new ProtocolException(ProtocolError.MalformedFrame);
         }
@@ -111,14 +124,26 @@ public static class WireProtocol
         {
             throw new ProtocolException(ProtocolError.UnsupportedVersion, hello.Version);
         }
-        return hello;
+    }
+
+    /// <summary>Reads a frame's prefix and checks that this side accepts such a frame.</summary>
+    internal static (FrameType Type, int Length) ReadFramePrefix(ReadOnlySpan<byte> prefix)
+    {
+        var type = (FrameType)prefix[0];
+        var length = BinaryPrimitives.ReadUInt32BigEndian(prefix[1..]);
+        var limit = type switch
+        {
+            FrameType.Hello or FrameType.Handshake => MaximumHandshakeSize,
+            FrameType.Header or FrameType.Goodbye => MaximumHeaderSize,
+            FrameType.Chunk => MaximumChunkSize,
+            _ => throw new ProtocolException(ProtocolError.UnknownFrameType, prefix[0]),
+        };
+        return length <= limit ? (type, (int)length) : throw new ProtocolException(ProtocolError.MessageTooLarge);
     }
 }
 
 /// <summary>The first frame each side sends.</summary>
-/// <param name="Name">The sender's name, such as the computer name.</param>
-public sealed record Hello(
-    [property: JsonPropertyName("name")] string Name)
+public sealed record Hello
 {
     /// <summary>Always <c>"communicate"</c>. Lets a receiver reject connections from other protocols.</summary>
     [JsonPropertyName("protocolName")]
@@ -128,6 +153,10 @@ public sealed record Hello(
     [JsonPropertyName("version")]
     public int Version { get; init; } = WireProtocol.Version;
 }
+
+/// <summary>What each side says about itself inside the handshake, encrypted.</summary>
+/// <param name="Name">The sender's name, such as the computer name.</param>
+internal sealed record Introduction([property: JsonPropertyName("name")] string Name);
 
 /// <summary>The value of the frame that starts a message.</summary>
 /// <remarks>Properties are declared in alphabetical order so the JSON keys come out sorted.</remarks>
@@ -172,5 +201,6 @@ public sealed record MessageHeader
 /// <summary>Source-generated JSON serialization for the protocol's own types.</summary>
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(Hello))]
+[JsonSerializable(typeof(Introduction))]
 [JsonSerializable(typeof(MessageHeader))]
 internal sealed partial class ProtocolJsonContext : JsonSerializerContext;
