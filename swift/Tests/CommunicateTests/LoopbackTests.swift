@@ -44,10 +44,13 @@ struct LoopbackTests {
             #expect(received.map(\.content) == sent.map(\.content))
             #expect(received.map(\.name) == sent.map(\.name))
             #expect(received.allSatisfy { $0.metadata["echo"] == "true" })
-            #expect(progress.values.count >= 3)
-            #expect(connection.peer?.name == "Echo")
+            // Each message's progress ends at 1.
+            #expect(progress.values.count { $0 == 1 } == sent.count)
+            #expect(progress.values.count > 2 * sent.count)
+            #expect(connection.device?.name == "Echo")
 
             await connection.close()
+            #expect(await connection.finish())
             group.cancelAll()
         }
     }
@@ -145,6 +148,54 @@ struct LoopbackTests {
         }
     }
 
+    @Test("A handler that throws ends only its own connection, and the app is told")
+    func failingHandler() async throws {
+        let failures = Log<(RemoteDevice?, any Error)>()
+        try await withThrowingTaskGroup { group in
+            let (ports, continuation) = AsyncStream.makeStream(of: UInt16.self)
+            group.addTask {
+                try await Communicator(serviceType: "test", name: "Server").host(advertise: false, onStateChange: { state in
+                    if case .ready(let port?) = state { continuation.yield(port) }
+                }, onConnectionError: { failures.append(($0, $1)) }) { connection in
+                    #expect(connection.device != nil)
+                    guard let message = try await connection.receive() else { return }
+                    // The second isn't a cancelled task, so it's a failure like any other.
+                    if message.text == "fail" { throw CocoaError(.fileNoSuchFile) }
+                    if message.text == "cancel" { throw CancellationError() }
+                    try await connection.send(message)
+                }
+            }
+            var iterator = ports.makeAsyncIterator()
+            let port = try #require(await iterator.next())
+
+            for (index, text) in ["fail", "cancel"].enumerated() {
+                let failing = Connection(host: "127.0.0.1", port: port, localName: "Phone")
+                try await failing.send(.text(text))
+                #expect(await failing.finish() == false)
+                try await waitUntil { failures.values.count == index + 1 }
+                #expect(failures.values[index].0?.name == "Phone")
+            }
+            #expect(failures.values[0].1 is CocoaError)
+
+            // Something that isn't a communicator.
+            let stranger = NetworkConnection(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: port)!)) { TCP() }
+            try await stranger.send(Data("GET / HTTP/1.1\r\n\r\n".utf8))
+            try await waitUntil { failures.values.count == 3 }
+            #expect(failures.values[2].0 == nil)
+
+            let working = Connection(host: "127.0.0.1", port: port)
+            try await working.send(.text("ok"))
+            #expect(try await working.receive()?.text == "ok")
+            #expect(await working.finish())
+
+            // Stopping isn't a failure.
+            let waiting = Connection(host: "127.0.0.1", port: port)
+            try await waiting.opened()
+            group.cancelAll()
+        }
+        #expect(failures.values.count == 3)
+    }
+
     @Test("finish() returns after the timeout when the other side never closes")
     func finishTimeout() async throws {
         try await withThrowingTaskGroup { group in
@@ -154,7 +205,7 @@ struct LoopbackTests {
             }
             let connection = Connection(host: "127.0.0.1", port: port)
             let start = ContinuousClock.now
-            await connection.finish(timeout: .milliseconds(300))
+            #expect(await connection.finish(timeout: .milliseconds(300)) == false)
             let elapsed = ContinuousClock.now - start
             #expect(elapsed >= .milliseconds(300))
             #expect(elapsed < .seconds(5))

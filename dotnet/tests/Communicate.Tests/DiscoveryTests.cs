@@ -48,7 +48,7 @@ public sealed class DiscoveryTests(ITestOutputHelper output)
 
         await using (var connection = await new Communicator(serviceType, "Client").ConnectAsync(peer).WaitAsync(Limit))
         {
-            Assert.Equal(Name, connection.Peer.Name);
+            Assert.Equal(Name, connection.Device.Name);
             await connection.SendAsync(Message.FromText("Hello"));
             Assert.Equal("Hello", (await connection.ReceiveAsync().WaitAsync(Limit))?.Text);
             await connection.CloseAsync();
@@ -81,7 +81,7 @@ public sealed class DiscoveryTests(ITestOutputHelper output)
             Assert.Equal("", peer.TxtRecord["flag"]);
         }
         await using var connection = await new Communicator(serviceType, "Client").ConnectAsync(peers[0]).WaitAsync(Limit);
-        Assert.Equal("Real", connection.Peer.Name);
+        Assert.Equal("Real", connection.Device.Name);
     }
 
     [WindowsFact]
@@ -108,7 +108,7 @@ public sealed class DiscoveryTests(ITestOutputHelper output)
         // Windows advertises these names in lower case.
         Assert.Equal("Zoë’s PC 🎹", peer.Name, ignoreCase: true);
         await using var connection = await new Communicator(serviceType, "Client").ConnectAsync(peer).WaitAsync(Limit);
-        Assert.Equal("Zoë’s PC 🎹", connection.Peer.Name);
+        Assert.Equal("Zoë’s PC 🎹", connection.Device.Name);
     }
 
     [WindowsFact]
@@ -152,9 +152,9 @@ public sealed class DiscoveryTests(ITestOutputHelper output)
             var device = new Device();
             var ready = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
             var watch = Stopwatch.StartNew();
-            device.publishing = communicator.PublishAsync(
+            device.publishing = communicator.HostAsync(
                 TestSupport.EchoAsync,
-                new PublishOptions { Advertise = advertise, TxtRecord = txtRecord, Listening = ready.SetResult },
+                new HostOptions { Advertise = advertise, TxtRecord = txtRecord, Listening = ready.SetResult },
                 device.stop.Token);
             await (await Task.WhenAny(ready.Task, device.publishing).WaitAsync(Limit));
             device.Port = await ready.Task;

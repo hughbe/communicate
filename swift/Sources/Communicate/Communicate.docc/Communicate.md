@@ -19,14 +19,14 @@ incoming connections are handled in an `async` closure, and a connection's messa
 let communicator = Communicator(serviceType: "chat")
 
 // On one device:
-try await communicator.publish { connection in
+try await communicator.host { connection in
     for try await message in connection.messages {
         print("\(connection) sent \(message.text ?? message.description)")
     }
 }
 
 // On another device:
-for try await peers in communicator.peers() {
+for try await peers in communicator.browse() {
     guard let peer = peers.first else { continue }
     let connection = communicator.connect(to: peer)
     try await connection.send(.text("Hello"))
@@ -52,14 +52,16 @@ Devices running the .NET library from the repository's `dotnet` folder use the s
 - ``Communicator``
 - ``Connection``
 - ``Message``
+- ``Transfer``
+- ``RemoteDevice``
 
 ### Discovery
 
 - ``Peer``
 - ``ServiceType``
-- ``Communicator/peers()``
-- ``Communicator/publish(advertise:txtRecord:port:onStateChange:handler:)``
-- ``Communicator/ListenerState``
+- ``Communicator/browse()``
+- ``Communicator/host(advertise:txtRecord:port:onStateChange:onConnectionError:handler:)``
+- ``Communicator/HostingState``
 
 ### Pairing
 
@@ -78,19 +80,14 @@ Devices running the .NET library from the repository's `dotnet` folder use the s
 - ``ReconnectionPolicy``
 - ``ReconnectionError``
 
-### Identities and codes
+### Identities
 
 - ``DeviceIdentity``
 - ``PublicIdentity``
-- ``Connection/RemoteDevice``
-- ``CodeExchange``
-- ``CodeExchangeError``
 - ``KeychainError``
 
 ### Protocol
 
 - <doc:Protocol>
-- ``WireProtocol``
-- ``MessageAssembler``
 - ``ProtocolError``
 - ``ConnectionError``

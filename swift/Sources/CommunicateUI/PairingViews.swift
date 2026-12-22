@@ -22,7 +22,7 @@ public struct PairingCodeEntry: View {
                 .foregroundStyle(.tint)
                 .accessibilityHidden(true)
             VStack(spacing: 8) {
-                Text("Pair with \(request.device.displayName)")
+                Text("Pair with \(request.device.name)")
                     .font(.headline)
                 Text("Enter the code shown on the other device.")
                     .foregroundStyle(.secondary)
@@ -94,7 +94,7 @@ public struct PairingCodeView: View {
     public var body: some View {
         VStack(spacing: 20) {
             VStack(spacing: 8) {
-                Text("“\(request.device.displayName)” wants to connect")
+                Text("“\(request.device.name)” wants to connect")
                     .font(.headline)
                 Text("To allow it, enter this code on that device.")
                     .foregroundStyle(.secondary)

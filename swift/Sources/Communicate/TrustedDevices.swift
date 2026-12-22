@@ -78,40 +78,20 @@ public final class TrustedDevices {
 
     /// Notes that a trusted device connected, and the name it gave. Returns `nil` if the device
     /// isn't trusted.
-    func recognize(_ device: Connection.RemoteDevice) -> TrustedDevice? {
+    func recognize(_ device: RemoteDevice) -> TrustedDevice? {
         guard let index = all.firstIndex(where: { $0.identity == device.identity }) else { return nil }
-        all[index].name = device.displayName
+        all[index].name = device.name
         all[index].lastConnectedAt = .now
         save()
         return all[index]
     }
 
     /// Trusts a device whose code was right.
-    func trust(_ device: Connection.RemoteDevice) -> TrustedDevice {
-        add(TrustedDevice(identity: device.identity, name: device.displayName, lastConnectedAt: .now))
+    func trust(_ device: RemoteDevice) -> TrustedDevice {
+        add(TrustedDevice(identity: device.identity, name: device.name, lastConnectedAt: .now))
     }
 
     private func save() {
         defaults?.set(try? JSONEncoder().encode(all), forKey: key)
-    }
-}
-
-extension Connection.RemoteDevice {
-    /// The name on one line and cut to 64 characters. A device can send any text as its name, so
-    /// show this and not ``name``.
-    public var displayName: String {
-        let visible = name.unicodeScalars.map { scalar -> Character in
-            switch scalar.properties.generalCategory {
-            case .control, .lineSeparator, .paragraphSeparator: " "
-            // Characters that reverse the direction of text can disguise a name. The joiner that
-            // some emoji need is in the same category.
-            case .format where scalar != "\u{200D}": " "
-            default: Character(scalar)
-            }
-        }
-        // Joining the scalars again puts combined characters back together.
-        let words = visible.map(String.init).joined().split(separator: " ")
-        let shown = String(words.joined(separator: " ").prefix(64))
-        return shown.isEmpty ? "Unnamed device" : shown
     }
 }

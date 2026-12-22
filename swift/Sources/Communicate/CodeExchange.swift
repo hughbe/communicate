@@ -4,9 +4,6 @@ import Foundation
 /// Checks that the person using both devices typed the code from one into the other, without
 /// revealing the code.
 ///
-/// Most apps should use ``PairingHost`` and ``Connection/pair(using:code:)``, which do everything
-/// described here. Use a `CodeExchange` only if your app needs to pair in another way.
-///
 /// A ``Connection`` is always encrypted, but the first time two devices meet, neither knows
 /// whether it reached the right one. Another device could be in between, connected to both. To
 /// rule that out, show a short random code on one device and ask the user to type it on the
@@ -33,9 +30,9 @@ import Foundation
 ///
 /// This is CPace, a password-authenticated key exchange, on the P-256 curve. <doc:Protocol>
 /// describes the calculation.
-public struct CodeExchange: Sendable {
+struct CodeExchange: Sendable {
     /// Which side of the exchange a device is on.
-    public enum Role: Sendable {
+    enum Role: Sendable {
         /// The user typed the code on this device.
         case typesCode
         /// This device shows the code.
@@ -43,9 +40,9 @@ public struct CodeExchange: Sendable {
     }
 
     /// One side's evidence that it knows the code.
-    public struct Proof: Sendable {
+    struct Proof: Sendable {
         /// The value to send to the other side.
-        public let value: Data
+        let value: Data
         private let key: SymmetricKey
         private let role: Role
 
@@ -57,7 +54,7 @@ public struct CodeExchange: Sendable {
 
         /// Whether `value` proves that the other side knows the same code and is at the other end
         /// of the same connection.
-        public func matches(_ value: Data) -> Bool {
+        func matches(_ value: Data) -> Bool {
             let other = Self.label(role == .typesCode ? .showsCode : .typesCode)
             return HMAC<SHA256>.isValidAuthenticationCode(value, authenticating: other, using: key)
         }
@@ -68,7 +65,7 @@ public struct CodeExchange: Sendable {
     }
 
     /// The value to send to the other side first. It says nothing about the code.
-    public let share: Data
+    let share: Data
 
     private let role: Role
     private let binding: Data
@@ -84,9 +81,9 @@ public struct CodeExchange: Sendable {
 
     /// Combines the other side's ``share`` with this one.
     ///
-    /// - Throws: ``CodeExchangeError/invalidShare`` if the value is not a share.
-    public func proof(for otherShare: Data) throws(CodeExchangeError) -> Proof {
-        guard otherShare.count == 32, let point = Self.point(x: otherShare) else { throw .invalidShare }
+    /// - Throws: ``ProtocolError/malformedFrame`` if the value is not a share.
+    func proof(for otherShare: Data) throws(ProtocolError) -> Proof {
+        guard otherShare.count == 32, let point = Self.point(x: otherShare) else { throw .malformedFrame }
         let shares = role == .typesCode ? share + otherShare : otherShare + share
         let input = Data("communicate code key\0".utf8) + Self.multiply(point, by: secret) + shares
         let key = HMAC<SHA256>.authenticationCode(for: input, using: SymmetricKey(data: binding))
@@ -94,7 +91,7 @@ public struct CodeExchange: Sendable {
     }
 
     /// A point on the curve that depends on the code and the connection.
-    static func generator(code: String, binding: Data) throws(CodeExchangeError) -> P256.KeyAgreement.PublicKey {
+    static func generator(code: String, binding: Data) throws(ProtocolError) -> P256.KeyAgreement.PublicKey {
         let input = Data("communicate code generator\0".utf8) + Data(code.utf8)
         let seed = SymmetricKey(data: HMAC<SHA256>.authenticationCode(for: input, using: SymmetricKey(data: binding)))
         var generator: P256.KeyAgreement.PublicKey?
@@ -105,7 +102,7 @@ public struct CodeExchange: Sendable {
             // depending on the code.
             if counter >= 31, let generator { return generator }
         }
-        throw .invalidShare
+        throw .malformedFrame
     }
 
     /// The point with this x-coordinate and an even y-coordinate, if the curve has one.
@@ -117,17 +114,5 @@ public struct CodeExchange: Sendable {
     private static func multiply(_ point: P256.KeyAgreement.PublicKey, by secret: P256.KeyAgreement.PrivateKey) -> Data {
         // Key agreement on P-256 fails only for the point at infinity, which `point` can't be.
         try! secret.sharedSecretFromKeyAgreement(with: point).withUnsafeBytes { Data($0) }
-    }
-}
-
-/// A ``CodeExchange`` could not be completed.
-public enum CodeExchangeError: Error, Sendable, Equatable, LocalizedError {
-    /// The value from the other side is not a ``CodeExchange/share``.
-    case invalidShare
-
-    public var errorDescription: String? {
-        switch self {
-        case .invalidShare: "The other device sent a value that isn’t part of a code exchange."
-        }
     }
 }

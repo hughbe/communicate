@@ -11,11 +11,11 @@ public enum ProtocolError
     MissingHello,
     /// <summary>A second hello arrived.</summary>
     UnexpectedHello,
-    /// <summary>A frame's type byte was not one of <see cref="FrameType"/>.</summary>
+    /// <summary>A frame had a type that the protocol doesn't define.</summary>
     UnknownFrameType,
     /// <summary>A frame's value could not be decoded, or a message's chunks carried more bytes than its header said.</summary>
     MalformedFrame,
-    /// <summary>A header asked for more content than <see cref="MessageAssembler.MaximumContentLength"/>, or a frame was too large.</summary>
+    /// <summary>A message was larger than <see cref="Communicator.MaximumMessageSize"/>, or a frame was too large.</summary>
     MessageTooLarge,
     /// <summary>A header used the ID of a message that had not finished arriving.</summary>
     DuplicateMessageId,
@@ -28,8 +28,8 @@ public enum ProtocolError
     /// <summary>The other side didn't finish the handshake in time.</summary>
     HandshakeTimedOut,
     /// <summary>
-    /// The other side asked to pair when this side was waiting for messages. One app uses
-    /// <see cref="PairingHost"/> or <see cref="Connection.PairAsync"/> and the other doesn't.
+    /// The other device pairs and this one doesn't. Its app uses <see cref="PairingHost"/> or
+    /// <see cref="Connection.PairAsync"/>, so this app has to use the other one.
     /// </summary>
     UnexpectedPairing,
 }
@@ -70,7 +70,7 @@ public sealed class ProtocolException : Exception
         ProtocolError.EndedWithoutGoodbye => "The connection ended without the other device saying goodbye.",
         ProtocolError.DecryptionFailed => "The connection was closed because something changed the encrypted data on its way here.",
         ProtocolError.HandshakeTimedOut => "The other device didn't answer in time.",
-        ProtocolError.UnexpectedPairing => "The other device asked to pair, but this device wasn't expecting it.",
+        ProtocolError.UnexpectedPairing => "The other device needs to pair, but this app doesn't.",
         _ => error.ToString(),
     };
 }

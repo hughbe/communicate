@@ -16,7 +16,7 @@ struct RobustnessTests {
         let start = ContinuousClock.now
         var message: Message?
         for _ in 0..<(32 << 10) {
-            if case .message(let complete) = try assembler.add(type: .chunk, value: chunk) { message = complete }
+            message = try assembler.add(type: .chunk, value: chunk).message
         }
         #expect(message?.content.count == 32 << 20)
         // Copying each time would move 500 GB, which takes minutes.
@@ -27,7 +27,7 @@ struct RobustnessTests {
     func oddContentTypes(type: String) throws {
         var assembler = MessageAssembler()
         let header = try JSONSerialization.data(withJSONObject: ["id": 1, "contentType": type, "length": 0])
-        guard case .message = try assembler.add(type: .header, value: header) else {
+        guard try assembler.add(type: .header, value: header).message != nil else {
             Issue.record("An empty message is complete after its header.")
             return
         }
@@ -44,7 +44,7 @@ struct RobustnessTests {
             let sending = Task { try await connection.send(.data(Data(count: 64 << 20))) }
             try await Task.sleep(for: .milliseconds(500))
             let start = ContinuousClock.now
-            await connection.finish(timeout: .seconds(1))
+            #expect(await connection.finish(timeout: .seconds(1)) == false)
             #expect(ContinuousClock.now - start < .seconds(5))
             sending.cancel()
             _ = await sending.result
@@ -79,6 +79,17 @@ struct RobustnessTests {
             await #expect(throws: ConnectionError.closed) { try await connection.send(.text("Too late")) }
             group.cancelAll()
         }
+    }
+
+    @Test("Messages over 256 MB are refused unless the app allows them")
+    func defaultLimit() throws {
+        func header(_ length: Int) -> Data { Data(#"{"contentType":"public.data","id":1,"length":\#(length)}"#.utf8) }
+        var normal = MessageAssembler()
+        _ = try normal.add(type: .header, value: header(256 << 20))
+        var strict = MessageAssembler()
+        #expect(throws: ProtocolError.messageTooLarge) { try strict.add(type: .header, value: header(256 << 20 + 1)) }
+        var generous = MessageAssembler(maximumContentLength: 1 << 40)
+        _ = try generous.add(type: .header, value: header(1 << 39))
     }
 
     @Test("A connection refuses messages larger than its limit")
@@ -152,11 +163,17 @@ struct SessionTests {
         guest.stopHosting()
         if case .ready = host.hostingState {} else { Issue.record("Hosting state is \(String(describing: host.hostingState)).") }
 
+        await guest.send(.text("Too early"))
+        #expect(guest.lastError == "The message wasn’t sent, because no device is connected." && guest.log.isEmpty)
+        guest.lastError = nil
+
         let connection = guest.connect(to: try #require(guest.peers.first))
         await guest.send(.text("Hello"), to: connection)
+        #expect(guest.log.first?.device.name == "Host")
         await eventually("The message never arrived.") { host.log.first?.message.text == "Hello" }
         await host.send(.text("Hi"))
         await eventually("The reply never arrived.") { guest.log.contains { $0.message.text == "Hi" } }
+        #expect(host.log.map(\.device.name) == ["Guest", "Guest"])
 
         // The device that accepted the connection can end it too.
         host.disconnect(try #require(host.connections.first))

@@ -2,6 +2,7 @@ using System.Text;
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
+using System.Text.RegularExpressions;
 
 namespace Communicate;
 
@@ -14,7 +15,7 @@ namespace Communicate;
 /// free-form <see cref="Metadata"/>. Create messages with the static helpers, such as
 /// <see cref="FromText(string)"/> and <see cref="FromFileAsync(string, CancellationToken)"/>.
 /// </remarks>
-public sealed record Message
+public sealed partial record Message
 {
     private static readonly IReadOnlyDictionary<string, string> NoMetadata = new Dictionary<string, string>();
 
@@ -42,8 +43,35 @@ public sealed record Message
     /// <summary>The message's bytes.</summary>
     public ReadOnlyMemory<byte> Content { get; init; }
 
-    /// <summary>A name for the content, such as the file name of a file.</summary>
+    /// <summary>
+    /// A name for the content, such as the file name of a file. A device can send any text as the
+    /// name, so use <see cref="FileName"/> to save a file.
+    /// </summary>
     public string? Name { get; init; }
+
+    /// <summary>
+    /// <see cref="Name"/> without folders or characters that file names can't have, or
+    /// <see langword="null"/> if nothing is left. It can't lead out of the folder you save to, but a
+    /// file with the same name may be there already.
+    /// </summary>
+    public string? FileName
+    {
+        get
+        {
+            var last = Name?.Split('/', '\\')[^1] ?? "";
+            var allowed = string.Concat(last.Select(character => char.IsControl(character) || "<>:\"|?*".Contains(character) ? '-' : character));
+            var name = allowed.Trim().TrimEnd('.', ' ');
+            if (name.Length == 0)
+            {
+                return null;
+            }
+            // Windows opens a device instead of a file for these names, whatever their extension.
+            return ReservedName().IsMatch(name) ? $"_{name}" : name;
+        }
+    }
+
+    [GeneratedRegex(@"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ReservedName();
 
     /// <summary>Extra key-value pairs for the app to use.</summary>
     public IReadOnlyDictionary<string, string> Metadata { get; init; }
@@ -88,7 +116,8 @@ public sealed record Message
     // Reading messages
 
     /// <summary>
-    /// The content as text, or <see langword="null"/> if the content type is not a text type.
+    /// The content as text, or <see langword="null"/> if the content type is not a text type. JSON and
+    /// text files count as text too, so check <see cref="Name"/> first if your app treats files differently.
     /// </summary>
     public string? Text => ContentTypes.IsText(ContentType) ? Encoding.UTF8.GetString(Content.Span) : null;
 

@@ -63,7 +63,7 @@ struct DotNetInteropTests {
         #expect(echoes.map(\.name) == sent.map(\.name))
         #expect(echoes.map { $0.metadata["k"] } == [nil, nil, "v"])
         #expect(echoes.allSatisfy { $0.metadata["echo"] == "true" })
-        #expect(connection.peer?.name.isEmpty == false)
+        #expect(connection.device?.name.isEmpty == false)
 
         await connection.close()
         #expect(try await connection.receive() == nil)

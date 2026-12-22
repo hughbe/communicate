@@ -1,24 +1,25 @@
 import Foundation
 import Network
 
-/// Publishes, finds and connects to other communicators that share a ``ServiceType``.
+/// Accepts connections from other devices, finds other devices, and connects to them. All of them use the
+/// same ``ServiceType``.
 ///
-/// To accept connections, call ``publish(advertise:txtRecord:port:onStateChange:handler:)`` in a
-/// task. To find other communicators, iterate ``peers()`` and pass a peer to
-/// ``connect(to:)``. Cancel the task to stop.
+/// To accept connections, call ``host(advertise:txtRecord:port:onStateChange:onConnectionError:handler:)``
+/// in a task. To find other devices, iterate ``browse()`` and pass a peer to ``connect(to:)``. Cancel
+/// the task to stop.
 ///
 /// ```swift
 /// let communicator = Communicator(serviceType: "myapp", name: "Living Room")
 ///
 /// // Host
-/// try await communicator.publish { connection in
+/// try await communicator.host { connection in
 ///     for try await message in connection.messages {
 ///         try await connection.send(.text("Echo: \(message.text ?? "")"))
 ///     }
 /// }
 ///
 /// // Client
-/// for try await peers in communicator.peers() {
+/// for try await peers in communicator.browse() {
 ///     guard let peer = peers.first else { continue }
 ///     let connection = communicator.connect(to: peer)
 ///     try await connection.send(.text("Hello"))
@@ -26,7 +27,7 @@ import Network
 /// }
 /// ```
 public struct Communicator: Sendable {
-    /// The Bonjour service type to publish and browse for.
+    /// The Bonjour service type to advertise and browse for.
     public var serviceType: ServiceType
     /// The name other devices see, in Bonjour and on each connection.
     public var name: String
@@ -37,12 +38,12 @@ public struct Communicator: Sendable {
     /// The largest message content this side accepts, in bytes. A connection to a device that
     /// tries to send more fails with ``ProtocolError/messageTooLarge``.
     ///
-    /// A message is held in memory until all of it has arrived. Set a limit that suits your
-    /// app if it accepts connections from devices you don't trust.
+    /// A message is held in memory until all of it has arrived, so set the limit to the largest
+    /// message that your app needs.
     public var maximumMessageSize: Int
 
-    /// The default for ``maximumMessageSize``: 4 GiB.
-    public static let defaultMaximumMessageSize = 4 << 30
+    /// The default for ``maximumMessageSize``, which is 256 MB.
+    public static let defaultMaximumMessageSize = 256 << 20
 
     /// Creates a communicator.
     ///
@@ -73,38 +74,46 @@ public struct Communicator: Sendable {
 
     // MARK: Hosting
 
-    /// The state of a published listener.
-    public enum ListenerState: Sendable, Equatable {
+    /// Whether a communicator that is hosting can accept connections.
+    public enum HostingState: Sendable, Equatable {
+        /// The listener is starting.
         case setup
         /// The listener is waiting for a usable network, for the given reason.
         case waiting(NWError)
-        /// The listener is published and accepting connections on `port`.
+        /// The listener is accepting connections on `port`.
         case ready(port: UInt16?)
+        /// The listener stopped because of an error.
         case failed(NWError)
+        /// Hosting was cancelled.
         case cancelled
     }
 
-    /// Listens for connections, publishes this communicator with Bonjour under ``name``, and
-    /// calls `handler` for every connection that arrives. Runs until the calling task is
-    /// cancelled or the listener fails.
+    /// Listens for connections, advertises this device with Bonjour under ``name``, and calls
+    /// `handler` for every device that connects. Runs until the calling task is cancelled or the
+    /// listener fails.
     ///
     /// Each connection stays open until its handler returns. The connection then says goodbye,
     /// if the handler did not, and waits up to ten seconds for the other side to close too,
-    /// so that everything the handler sent arrives. An error thrown by a handler closes that
-    /// connection only.
+    /// so that everything the handler sent arrives. An error thrown by a handler ends that
+    /// connection only, and is passed to `onConnectionError`. To the other device it looks as if the
+    /// connection dropped.
     ///
     /// - Parameters:
-    ///   - advertise: Whether to publish the service with Bonjour. Turn it off to accept
+    ///   - advertise: Whether to advertise the service with Bonjour. Turn it off to accept
     ///     connections only from devices that know this device's address and `port`.
-    ///   - txtRecord: Key-value pairs published alongside the service.
+    ///   - txtRecord: Key-value pairs advertised alongside the service.
     ///   - port: The TCP port to listen on. Defaults to a port the system picks.
     ///   - onStateChange: Called when the listener's state changes.
-    ///   - handler: Called for every new connection.
-    public func publish(
+    ///   - onConnectionError: Called when a connection ends because `handler` threw an error, or
+    ///     because the other device didn't finish the handshake. The device is `nil` in the second
+    ///     case. Nothing else reports these errors.
+    ///   - handler: Handles one connection. ``Connection/device`` is already known when it is called.
+    public func host(
         advertise: Bool = true,
         txtRecord: [String: String] = [:],
         port: UInt16? = nil,
-        onStateChange: (@Sendable (ListenerState) -> Void)? = nil,
+        onStateChange: (@Sendable (HostingState) -> Void)? = nil,
+        onConnectionError: (@Sendable (RemoteDevice?, any Error) -> Void)? = nil,
         handler: @escaping @Sendable (Connection) async throws -> Void
     ) async throws {
         var parameters = NWParametersBuilder<TCP>.parameters { WireProtocol.stack() }
@@ -122,7 +131,7 @@ public struct Communicator: Sendable {
             : try NetworkListener(using: parameters)
         if let onStateChange {
             listener.onStateUpdate { listener, state in
-                onStateChange(ListenerState(state, port: listener.port?.rawValue))
+                onStateChange(HostingState(state, port: listener.port?.rawValue))
             }
         }
         try await listener.run { channel in
@@ -134,23 +143,24 @@ public struct Communicator: Sendable {
                 maximumMessageSize: maximumMessageSize
             )
             do {
+                try await connection.opened()
                 try await handler(connection)
                 await connection.finish()
-            } catch is CancellationError {
-                throw CancellationError()
             } catch {
-                // An error in one connection's handler does not stop the listener.
+                // An error in one connection's handler doesn't stop the listener.
+                try Task.checkCancellation()
+                onConnectionError?(connection.device, error)
             }
         }
     }
 
-    // MARK: Finding peers
+    // MARK: Finding devices
 
-    /// The communicators currently published on the local network.
+    /// The devices that are hosting on the local network now.
     ///
     /// The stream yields the full list, sorted by name, every time it changes. It runs until
     /// the consuming task is cancelled.
-    public func peers() -> AsyncThrowingStream<[Peer], any Error> {
+    public func browse() -> AsyncThrowingStream<[Peer], any Error> {
         let browser = NetworkBrowser(
             for: .bonjour(serviceType.bonjourType, domain: serviceType.domain, includeTxtRecord: true)
         )
@@ -176,7 +186,7 @@ public struct Communicator: Sendable {
 
     // MARK: Connecting
 
-    /// Creates a connection to a peer found by ``peers()``.
+    /// Creates a connection to a peer found by ``browse()``.
     ///
     /// The connection starts to open straight away. You can send at once, and the message waits
     /// until the connection is ready.
@@ -184,14 +194,14 @@ public struct Communicator: Sendable {
         Connection(to: peer.endpoint, localName: name, identity: identity, maximumMessageSize: maximumMessageSize)
     }
 
-    /// Creates a connection to a host name or IP address and port, for peers that Bonjour
-    /// cannot see.
+    /// Creates a connection to a host name or IP address and port, for devices that Bonjour
+    /// can't find.
     public func connect(host: String, port: UInt16) -> Connection {
         Connection(host: host, port: port, localName: name, identity: identity, maximumMessageSize: maximumMessageSize)
     }
 }
 
-extension Communicator.ListenerState {
+extension Communicator.HostingState {
     init(_ state: NetworkListener<TCP>.State, port: UInt16?) {
         switch state {
         case .setup: self = .setup

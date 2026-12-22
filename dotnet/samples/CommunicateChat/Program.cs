@@ -1,5 +1,5 @@
 // A command-line chat that talks to Communicate devices: other copies of this program, the
-// Swift package's CommunicateDemo app, or any app that uses the "communicate-demo" service type.
+// repository's Communicate Demo app, or any app that uses the "communicate-demo" service type.
 //
 //   communicate-chat listen [--port N] [--no-bonjour]   Accept connections and chat with them.
 //   communicate-chat connect <host> <port>              Connect to a device and chat with it.
@@ -18,7 +18,8 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using Communicate;
 
-var communicator = new Communicator("communicate-demo");
+// Big enough for long videos. Each message is held in memory.
+var communicator = new Communicator("communicate-demo") { MaximumMessageSize = 2_000_000_000 };
 var pairs = !args.Contains("--no-pairing");
 args = [.. args.Where(argument => argument != "--no-pairing")];
 var trustedDevices = new TrustedDevices();
@@ -29,7 +30,7 @@ pairing.RequestsChanged += (_, _) =>
     foreach (var request in pairing.Requests.Where(request => shown.TryAdd(request, true)))
     {
         // Tests read this line to find the code.
-        Console.WriteLine($"Code for {request.Device.DisplayName}: {request.Code}");
+        Console.WriteLine($"Code for {request.Device.Name}: {request.Code}");
     }
 };
 using var quit = new CancellationTokenSource();
@@ -64,7 +65,7 @@ catch (Exception exception) when (exception is System.Net.Sockets.SocketExceptio
 async Task<int> ListenAsync(string[] options)
 {
     var connections = new ConcurrentDictionary<Connection, bool>();
-    var publishing = communicator.PublishAsync(
+    var hosting = communicator.HostAsync(
         async (connection, cancellationToken) =>
         {
             await AdmitAsync(connection, cancellationToken);
@@ -78,16 +79,16 @@ async Task<int> ListenAsync(string[] options)
                 connections.TryRemove(connection, out _);
             }
         },
-        PublishOptions(options),
+        Options(options),
         quit.Token);
 
     // Listening only ends by itself when it fails, for example because the port is in use.
-    if (await Task.WhenAny(publishing, ChatAsync(() => connections.Keys)) == publishing)
+    if (await Task.WhenAny(hosting, ChatAsync(() => connections.Keys)) == hosting)
     {
-        await publishing;
+        await hosting;
     }
     quit.Cancel();
-    await publishing;
+    await hosting;
     return 0;
 }
 
@@ -146,7 +147,7 @@ async Task<int> BrowseAsync()
 
 async Task<int> EchoAsync(string[] options)
 {
-    await communicator.PublishAsync(
+    await communicator.HostAsync(
         async (connection, cancellationToken) =>
         {
             await AdmitAsync(connection, cancellationToken);
@@ -156,7 +157,7 @@ async Task<int> EchoAsync(string[] options)
                 await connection.SendAsync(message with { Metadata = metadata }, cancellationToken);
             }
         },
-        PublishOptions(options),
+        Options(options),
         quit.Token);
     return 0;
 }
@@ -194,16 +195,8 @@ async Task AdmitAsync(Connection connection, CancellationToken cancellationToken
     {
         return;
     }
-    try
-    {
-        var device = await pairing.AdmitAsync(connection, cancellationToken);
-        Console.WriteLine($"Paired with {device.Name}.");
-    }
-    catch (Exception exception) when (exception is PairingException or ProtocolException)
-    {
-        Console.WriteLine($"{connection.Peer.DisplayName}: {exception.Message}");
-        throw;
-    }
+    var device = await pairing.AdmitAsync(connection, cancellationToken);
+    Console.WriteLine($"Paired with {device.Name}.");
 }
 
 // Pairs with the device that this one connected to.
@@ -219,13 +212,13 @@ async Task PairAsync(Connection connection)
         {
             Console.Error.WriteLine(request.IsRetry
                 ? $"That code wasn't right. Tries left: {request.AttemptsLeft}."
-                : $"Enter the code shown on {request.Device.DisplayName}:");
+                : $"Enter the code shown on {request.Device.Name}:");
             return await Task.Run(Console.In.ReadLine, cancellationToken) ?? throw new OperationCanceledException();
         },
         quit.Token);
 }
 
-PublishOptions PublishOptions(string[] options) => new()
+HostOptions Options(string[] options) => new()
 {
     Port = options.SkipWhile(option => option != "--port").Skip(1).Select(ParsePort).FirstOrDefault(),
     Advertise = !options.Contains("--no-bonjour") && OperatingSystem.IsWindowsVersionAtLeast(10),
@@ -235,6 +228,7 @@ PublishOptions PublishOptions(string[] options) => new()
         Console.WriteLine($"Listening on port {port} as {communicator.Name}.");
         Console.Out.Flush();
     },
+    ConnectionFailed = (device, exception) => Console.WriteLine($"{device?.Name ?? "Unknown device"}: {exception.Message}"),
 };
 
 // Prints each message that arrives until the other side says goodbye. Returns whether the

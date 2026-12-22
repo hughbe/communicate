@@ -12,7 +12,7 @@ import Synchronization
 ///
 /// When you have nothing more to send, call ``close()``, keep receiving until ``receive(progress:)`` returns `nil`,
 /// and then call ``finish(timeout:)``, so that everything you sent reaches the other side
-/// before the connection is released. A ``Communicator/publish(advertise:txtRecord:port:onStateChange:handler:)``
+/// before the connection is released. A ``Communicator/host(advertise:txtRecord:port:onStateChange:onConnectionError:handler:)``
 /// handler only needs to return: the communicator finishes the connection for you.
 ///
 /// ```swift
@@ -27,22 +27,6 @@ import Synchronization
 public final class Connection: Sendable, Identifiable, Hashable, CustomStringConvertible {
     /// The state of the underlying network connection.
     public typealias State = NetworkChannel<TCP>.State
-    /// The state of a message that has started to arrive.
-    public typealias Transfer = MessageAssembler.Transfer
-
-    /// The device at the other end of a connection.
-    public struct RemoteDevice: Sendable, Hashable {
-        /// The name the device gave. Any device can claim any name.
-        public var name: String
-        /// The public key that the device proved to have.
-        public var identity: PublicIdentity
-
-        /// Creates a description of a device, for example for a preview.
-        public init(name: String, identity: PublicIdentity) {
-            self.name = name
-            self.identity = identity
-        }
-    }
 
     /// What the handshake produced.
     private struct Session: Sendable {
@@ -63,6 +47,8 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     let unreachable: AsyncStream<NWError>
     /// Makes a new connection to the same place, or `nil` if the other device made this one.
     let redial: (@Sendable () -> Connection)?
+    /// If this connection replaced one that dropped, the number of the try that made it and when it did.
+    let reopened = Mutex<(attempt: Int, time: ContinuousClock.Instant)?>(nil)
 
     private let channel: NetworkConnection<TCP>
     private let opening: Task<Session, any Error>
@@ -75,6 +61,8 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
         var device: RemoteDevice?
         var decoder: FrameDecoder?
         var assembler: MessageAssembler
+        /// Whether the other side sent a pairing frame when this side expected messages.
+        var receivedUnexpectedPairing = false
         /// Whether the other side has shut down its sending half.
         var reachedEndOfStream = false
     }
@@ -153,7 +141,7 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     ///   - identity: The key that proves who this device is. The default is a new one, which the
     ///     other side can't recognize next time.
     ///   - maximumMessageSize: The largest message content this side accepts, in bytes.
-    public convenience init(
+    convenience init(
         to endpoint: NWEndpoint,
         localName: String = Communicator.defaultName,
         identity: DeviceIdentity = DeviceIdentity(),
@@ -172,7 +160,7 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     }
 
     /// Creates a connection to a host name or IP address and port.
-    public convenience init(
+    convenience init(
         host: String,
         port: UInt16,
         localName: String = Communicator.defaultName,
@@ -200,13 +188,13 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
 
     /// The device at the other end, or `nil` until the handshake is done. ``opened()`` waits
     /// for it.
-    public var peer: RemoteDevice? {
+    public var device: RemoteDevice? {
         receiving.state.withLock { $0.device }
     }
 
     /// The other side's name once the handshake is done, otherwise its address.
     public var description: String {
-        peer?.name ?? remoteEndpoint.map { "\($0)" } ?? "Connection \(id.uuidString.prefix(8))"
+        device?.name ?? remoteEndpoint.map { "\($0)" } ?? "Connection \(id.uuidString.prefix(8))"
     }
 
     // MARK: Opening
@@ -227,7 +215,7 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     /// - Parameters:
     ///   - code: The code that this device shows, or that the user typed on it.
     ///   - role: Whether the user typed the code on this device or reads it from here.
-    public func codeExchange(code: String, role: CodeExchange.Role) async throws -> CodeExchange {
+    func codeExchange(code: String, role: CodeExchange.Role) async throws -> CodeExchange {
         try CodeExchange(code: code, role: role, binding: await opening.valueUnlessCancelled.binding)
     }
 
@@ -367,31 +355,43 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     /// Closes this side, then waits until the other side has said goodbye and ended its
     /// stream, or until `timeout` has passed.
     ///
-    /// When it returns without timing out, the other side has read everything this side sent,
-    /// so the connection can be released without losing data. Messages that arrive while it
-    /// waits are discarded, so don't call it while another task is receiving.
-    public func finish(timeout: Duration = .seconds(10)) async {
-        await withTaskGroup { group in
+    /// Messages that arrive while it waits are discarded, so don't call it while another task is
+    /// receiving.
+    ///
+    /// - Returns: Whether the other side read everything this side sent. It is `false` if the time ran
+    ///   out, the connection failed, or the other device pairs and this one didn't.
+    @discardableResult
+    public func finish(timeout: Duration = .seconds(10)) async -> Bool {
+        await withTaskGroup(of: Bool.self) { group in
+            defer { group.cancelAll() }
             group.addTask {
                 // Inside the time limit, because sending the goodbye waits for as long as the
                 // other side isn't reading.
                 await self.close()
                 while (try? await self.receive()) != nil {}
-                await self.readToEndOfStream()
+                let isAtEnd = await self.readToEndOfStream()
+                // The other side ends its stream only after it has read this side's goodbye.
+                return isAtEnd && self.closing.withLock { $0.receivedGoodbye }
+                    && !self.receiving.state.withLock { $0.receivedUnexpectedPairing }
             }
             group.addTask {
                 try? await Task.sleep(for: timeout)
+                return false
             }
-            await group.next()
-            group.cancelAll()
+            return await group.next() ?? false
         }
     }
 
     /// Reads and discards bytes until the other side ends its stream or the connection fails.
-    private func readToEndOfStream() async {
-        while !receiving.state.withLock({ $0.reachedEndOfStream }),
-              let received = try? await channel.receive(atLeast: 1, atMost: 64 * 1024),
-              !received.metadata.endOfStream {}
+    /// Returns whether the stream ended.
+    private func readToEndOfStream() async -> Bool {
+        while !receiving.state.withLock({ $0.reachedEndOfStream }) {
+            guard let received = try? await channel.receive(atLeast: 1, atMost: 64 * 1024) else { return false }
+            if received.metadata.endOfStream { return true }
+            // A cancelled receive returns nothing.
+            if received.content.isEmpty { return false }
+        }
+        return true
     }
 
     // MARK: Receiving
@@ -399,7 +399,7 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     /// Waits for the next complete message. Only one task may receive at a time, and the
     /// connection cannot be used after a receive is cancelled.
     ///
-    /// - Parameter progress: Called each time more of a message's content arrives.
+    /// - Parameter progress: Called each time more of a message's content arrives, and when all of it has.
     /// - Returns: The message, or `nil` once the other side has said goodbye.
     /// - Throws: ``ProtocolError`` if the other side breaks the protocol, including when its
     ///   stream ends without a goodbye, or an `NWError` if the connection fails.
@@ -407,17 +407,19 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
         let writer = try await opening.valueUnlessCancelled.writer
         while true {
             guard let (type, value) = try await readFrameUntilGoodbye(writer) else { return nil }
-            if type == .pairing { throw ProtocolError.unexpectedPairing }
+            if type == .pairing {
+                receiving.state.withLock { $0.receivedUnexpectedPairing = true }
+                if case .request = try? JSONDecoder().decode(PairingMessage.self, from: value) {
+                    try? await sendPairing(.refused(.notPaired))
+                }
+                throw ProtocolError.unexpectedPairing
+            }
 
-            let event = try receiving.state.withLock { state throws(ProtocolError) in
+            let (message, transfer) = try receiving.state.withLock { state throws(ProtocolError) in
                 try state.assembler.add(type: type, value: value)
             }
-            switch event {
-            case .progress(let transfer):
-                progress?(transfer)
-            case .message(let message):
-                return message
-            }
+            progress?(transfer)
+            if let message { return message }
         }
     }
 

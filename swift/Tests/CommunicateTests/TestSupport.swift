@@ -30,7 +30,7 @@ func startRawServer(
 }
 
 /// A communicator listening on a free port without Bonjour, through the same
-/// ``Communicator/publish(advertise:txtRecord:port:onStateChange:handler:)`` code apps use.
+/// ``Communicator/host(advertise:txtRecord:port:onStateChange:onConnectionError:handler:)`` code apps use.
 func startServer(
     name: String = "Server",
     in group: inout ThrowingTaskGroup<Void, any Error>,
@@ -40,7 +40,7 @@ func startServer(
     let (ports, continuation) = AsyncStream.makeStream(of: UInt16.self)
     let communicator = Communicator(serviceType: "test", name: name)
     group.addTask {
-        try await communicator.publish(advertise: false, onStateChange: { state in
+        try await communicator.host(advertise: false, onStateChange: { state in
             if case .ready(let port?) = state { continuation.yield(port) }
         }, handler: handler)
     }

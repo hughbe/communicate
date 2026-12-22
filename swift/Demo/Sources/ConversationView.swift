@@ -51,7 +51,6 @@ struct ConversationView: View {
     }
 
     private func openCamera() async {
-        guard CaptureError.canCapture else { return show(CaptureError.needsApp) }
         // Without permission the system's camera opens, but shows nothing and takes no pictures.
         guard await AVCaptureDevice.requestAccess(for: .video) else { return show(CaptureError.cameraNotAllowed) }
         isShowingCamera = true
@@ -64,7 +63,7 @@ struct ConversationView: View {
     private var title: String {
         switch session.connections.count {
         case 0: session.reconnections.isEmpty ? "Not Connected" : "Reconnecting…"
-        case 1: session.connections[0].peer?.displayName ?? "Connected"
+        case 1: session.connections[0].device?.name ?? "Connected"
         case let count: "\(count) Connected"
         }
     }
@@ -124,7 +123,7 @@ struct ConversationView: View {
                 }
                 .disabled(!CameraView.isAvailable)
                 Button("Record Audio", systemImage: "mic") {
-                    CaptureError.canCapture ? isRecordingAudio = true : show(CaptureError.needsApp)
+                    isRecordingAudio = true
                 }
                 Button("File", systemImage: "doc") { isImportingFile = true }
             }
@@ -222,7 +221,7 @@ private struct EventRow: View {
     }
 
     private var text: String {
-        let name = event.device.displayName
+        let name = event.device.name
         return switch event.kind {
         case .connected: "Connected to \(name)."
         case .disconnected: "You disconnected from \(name)."

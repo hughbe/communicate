@@ -76,7 +76,7 @@ struct ConnectionPanel: View {
             ForEach(session.connections) { connection in
                 HStack {
                     Button(action: showConversation) {
-                        Label(connection.peer?.displayName ?? "Unknown Device", systemImage: "checkmark.circle.fill")
+                        Label(connection.device?.name ?? "Unknown Device", systemImage: "checkmark.circle.fill")
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(.rect)
                     }
@@ -89,7 +89,7 @@ struct ConnectionPanel: View {
                 HStack {
                     ProgressView()
                         .controlSize(.small)
-                    Text("Reconnecting to \(reconnection.device.displayName)…")
+                    Text("Reconnecting to \(reconnection.device.name)…")
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Button("Cancel") { session.cancel(reconnection) }
                 }

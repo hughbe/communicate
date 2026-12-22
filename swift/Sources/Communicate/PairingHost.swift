@@ -4,13 +4,13 @@ import Observation
 /// Lets devices connect to this one only after the user has paired them.
 ///
 /// Make one for the whole app and call ``admit(_:)`` first in the handler that you pass to
-/// ``Communicator/publish(advertise:txtRecord:port:onStateChange:handler:)``. It returns once the
-/// device at the other end is one that the user has paired. The other device calls
+/// ``Communicator/host(advertise:txtRecord:port:onStateChange:onConnectionError:handler:)``. It
+/// returns once the device at the other end is one that the user has paired. The other device calls
 /// ``Connection/pair(using:code:)``.
 ///
 /// ```swift
 /// let pairing = PairingHost(trustedDevices: TrustedDevices())
-/// try await communicator.publish { connection in
+/// try await communicator.host { connection in
 ///     let device = try await pairing.admit(connection)
 ///     for try await message in connection.messages {
 ///         print(device.name, message.text ?? "")
@@ -31,12 +31,12 @@ public final class PairingHost {
     public struct Request: Identifiable, Sendable, Hashable {
         public let id = UUID()
         /// The device that asked. Its name isn't verified, because any device can claim any name.
-        public var device: Connection.RemoteDevice
+        public var device: RemoteDevice
         /// The code to show. The user types it on the other device.
         public var code: String
 
         /// Creates a request, for example for a preview.
-        public init(device: Connection.RemoteDevice, code: String) {
+        public init(device: RemoteDevice, code: String) {
             self.device = device
             self.code = code
         }
@@ -45,11 +45,11 @@ public final class PairingHost {
     /// How many wrong codes are accepted from all devices together within ``wrongCodePeriod``.
     /// After that no device can pair for a while, so that a program on the network can't connect
     /// again and again until it guesses a code.
-    public static let wrongCodeLimit = 10
+    static let wrongCodeLimit = 10
     /// How long a wrong code counts towards ``wrongCodeLimit``.
-    public static let wrongCodePeriod = Duration.seconds(600)
+    static let wrongCodePeriod = Duration.seconds(600)
     /// How many devices can wait for a code at once.
-    public static let requestLimit = 3
+    static let requestLimit = 3
 
     /// The devices that are waiting for a code, oldest first. Show each one's code to the user.
     public private(set) var requests: [Request] = []
@@ -85,6 +85,7 @@ public final class PairingHost {
         do {
             return try await pair(connection)
         } catch {
+            if error as? PairingError == .notPaired { try? await connection.sendPairing(.refused(.notPaired)) }
             // Gives the reason time to arrive.
             await connection.finish(timeout: .seconds(2))
             throw error
@@ -100,12 +101,16 @@ public final class PairingHost {
 
     private func pair(_ connection: Connection) async throws -> TrustedDevice {
         let device = try await connection.opened()
-        guard case .request(let trustsThisDevice) = try await connection.receivePairing(within: Pairing.replyTimeout) else {
+        guard case .request(let trustsThisDevice, let canEnterCode) = try await connection.receivePairing(within: Pairing.replyTimeout) else {
             throw ProtocolError.malformedFrame
         }
         if trustsThisDevice, let trusted = trustedDevices.recognize(device) {
             try await connection.sendPairing(.accepted)
             return trusted
+        }
+        guard canEnterCode else {
+            try await connection.sendPairing(.refused(.notTrusted))
+            throw PairingError.notTrusted
         }
         // A device that lost its connection may be asking again.
         for earlier in requests where earlier.device.identity == device.identity { refuse(earlier.id, .expired) }

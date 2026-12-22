@@ -5,7 +5,7 @@ using System.Text.Json.Serialization;
 namespace Communicate;
 
 /// <summary>The type byte at the start of each frame.</summary>
-public enum FrameType : byte
+internal enum FrameType : byte
 {
     /// <summary>Names the protocol. Always the first frame on a connection.</summary>
     Hello = 1,
@@ -26,10 +26,9 @@ public enum FrameType : byte
 /// </summary>
 /// <remarks>
 /// <c>swift/Sources/Communicate/Communicate.docc/Protocol.md</c> in the repository is the full
-/// specification. <see cref="Connection"/> and <see cref="Communicator"/> handle the protocol
-/// for you, so you only need this class to write tests or to inspect frames.
+/// specification.
 /// </remarks>
-public static class WireProtocol
+internal static class WireProtocol
 {
     /// <summary>The protocol version this library speaks.</summary>
     public const int Version = 1;
@@ -149,7 +148,7 @@ public static class WireProtocol
 }
 
 /// <summary>The first frame each side sends.</summary>
-public sealed record Hello
+internal sealed record Hello
 {
     /// <summary>Always <c>"communicate"</c>. Lets a receiver reject connections from other protocols.</summary>
     [JsonPropertyName("protocolName")]
@@ -166,7 +165,7 @@ internal sealed record Introduction([property: JsonPropertyName("name")] string 
 
 /// <summary>The value of the frame that starts a message.</summary>
 /// <remarks>Properties are declared in alphabetical order so the JSON keys come out sorted.</remarks>
-public sealed record MessageHeader
+internal sealed record MessageHeader
 {
     /// <summary>Creates an empty header, for JSON deserialization.</summary>
     public MessageHeader()

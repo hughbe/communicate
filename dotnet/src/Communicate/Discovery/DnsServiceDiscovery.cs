@@ -294,7 +294,7 @@ internal static class DnsServiceDiscovery
                     }
                 }
             }
-            return new Peer(name, serviceType, hostName, data->wPort, addresses, txtRecord);
+            return new Peer(DeviceName.MakeSafe(name), serviceType, hostName, data->wPort, addresses, txtRecord) { PublishedName = name };
         }
 
         private void Removed(string fullName)
@@ -527,7 +527,7 @@ internal static class DnsServiceDiscovery
                 }
             }
             var hostName = instance->pszHostName is null ? "" : new string(instance->pszHostName).TrimEnd('.');
-            return new Peer(name, browser.ServiceType, hostName, instance->wPort, addresses, txtRecord);
+            return new Peer(DeviceName.MakeSafe(name), browser.ServiceType, hostName, instance->wPort, addresses, txtRecord) { PublishedName = name };
         }
 
         private void Free()

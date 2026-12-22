@@ -6,8 +6,8 @@ using Communicate.Discovery;
 
 namespace Communicate;
 
-/// <summary>Options for <see cref="Communicator.PublishAsync"/>.</summary>
-public sealed record PublishOptions
+/// <summary>Options for <see cref="Communicator.HostAsync"/>.</summary>
+public sealed record HostOptions
 {
     /// <summary>The TCP port to listen on. 0, the default, picks a free port.</summary>
     public int Port { get; init; }
@@ -16,25 +16,32 @@ public sealed record PublishOptions
     public IReadOnlyDictionary<string, string>? TxtRecord { get; init; }
 
     /// <summary>
-    /// Whether to advertise the service with Bonjour. Defaults to <see langword="true"/>. Turn it
-    /// off to accept connections only from devices that know this device's address, or on
-    /// operating systems other than Windows.
+    /// Whether to advertise the service with Bonjour, so that other devices can find it. Defaults to
+    /// <see langword="true"/>, which needs Windows 10 or later. Turn it off on other operating systems,
+    /// or to accept connections only from devices that know this device's address.
     /// </summary>
     public bool Advertise { get; init; } = true;
 
     /// <summary>Called once the listener is ready, with the port it listens on.</summary>
     public Action<int>? Listening { get; init; }
+
+    /// <summary>
+    /// Called when a connection ends because the handler threw an exception, or because the other
+    /// device didn't finish the handshake. The device is <see langword="null"/> in the second case.
+    /// Nothing else reports these exceptions. It can be called on several threads at once.
+    /// </summary>
+    public Action<RemoteDevice?, Exception>? ConnectionFailed { get; init; }
 }
 
 /// <summary>
-/// Publishes this device, finds other devices, and connects to them.
+/// Accepts connections from other devices, finds other devices, and connects to them.
 /// </summary>
 /// <remarks>
 /// <code>
 /// var communicator = new Communicator("chat");
 ///
 /// // Accept connections and print what arrives.
-/// await communicator.PublishAsync(async (connection, cancellationToken) =>
+/// await communicator.HostAsync(async (connection, cancellationToken) =>
 /// {
 ///     await foreach (var message in connection.ReceiveAllAsync(cancellationToken))
 ///     {
@@ -57,7 +64,7 @@ public sealed class Communicator(ServiceType serviceType, string? name = null, D
     /// <summary>This computer's name.</summary>
     public static string DefaultName => Environment.MachineName;
 
-    /// <summary>The Bonjour service type to publish and browse for.</summary>
+    /// <summary>The Bonjour service type to advertise and browse for.</summary>
     public ServiceType ServiceType { get; } = serviceType;
 
     /// <summary>The name other devices see, in Bonjour and on each connection.</summary>
@@ -68,11 +75,13 @@ public sealed class Communicator(ServiceType serviceType, string? name = null, D
 
     /// <summary>
     /// The largest message content this side accepts, in bytes. A connection to a device that
-    /// tries to send more fails with <see cref="ProtocolError.MessageTooLarge"/>. Set a limit that
-    /// suits your app if it accepts connections from devices you don't trust, because a message
-    /// is held in memory until all of it has arrived.
+    /// tries to send more fails with <see cref="ProtocolError.MessageTooLarge"/>. A message is held in
+    /// memory until all of it has arrived, and one of more than about 2 GB can't be received at all.
     /// </summary>
-    public long MaximumMessageSize { get; init; } = MessageAssembler.DefaultMaximumContentLength;
+    public long MaximumMessageSize { get; init; } = DefaultMaximumMessageSize;
+
+    /// <summary>The default for <see cref="MaximumMessageSize"/>, which is 256 MB.</summary>
+    public const long DefaultMaximumMessageSize = 256L << 20;
 
     /// <summary>
     /// Listens for connections, advertises them with Bonjour, and calls <paramref name="handler"/>
@@ -81,19 +90,20 @@ public sealed class Communicator(ServiceType serviceType, string? name = null, D
     /// </summary>
     /// <remarks>
     /// When a handler returns, its connection says goodbye if the handler did not, waits up to
-    /// ten seconds for the other side to finish too, and is then disposed. An exception thrown
-    /// by a handler ends that connection only.
+    /// ten seconds for the other side to finish too, and is then disposed. An exception thrown by a
+    /// handler ends that connection only, and is passed to <see cref="HostOptions.ConnectionFailed"/>.
+    /// To the other device it looks as if the connection dropped.
     /// </remarks>
-    /// <param name="handler">Handles one connection. Its token is cancelled when publishing stops.</param>
+    /// <param name="handler">Handles one connection. Its token is cancelled when hosting stops.</param>
     /// <param name="options">The port, TXT record and other settings.</param>
-    /// <param name="cancellationToken">Stops publishing and cancels every handler.</param>
-    public async Task PublishAsync(
+    /// <param name="cancellationToken">Stops hosting and cancels every handler.</param>
+    public async Task HostAsync(
         Func<Connection, CancellationToken, Task> handler,
-        PublishOptions? options = null,
+        HostOptions? options = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        options ??= new PublishOptions();
+        options ??= new HostOptions();
 
         // Accept both IPv6 and IPv4 where IPv6 is turned on, and otherwise IPv4.
         using var listener = new TcpListener(Socket.OSSupportsIPv6 ? IPAddress.IPv6Any : IPAddress.Any, options.Port);
@@ -116,7 +126,7 @@ public sealed class Communicator(ServiceType serviceType, string? name = null, D
             {
                 var socket = await listener.AcceptSocketAsync(cancellationToken).ReportCancellationAsync(cancellationToken).ConfigureAwait(false);
                 handlers.RemoveAll(task => task.IsCompleted);
-                handlers.Add(HandleAsync(socket, handler, cancellationToken));
+                handlers.Add(HandleAsync(socket, handler, options.ConnectionFailed, cancellationToken));
             }
         }
         finally
@@ -126,19 +136,25 @@ public sealed class Communicator(ServiceType serviceType, string? name = null, D
         }
     }
 
-    private async Task HandleAsync(Socket socket, Func<Connection, CancellationToken, Task> handler, CancellationToken cancellationToken)
+    private async Task HandleAsync(Socket socket, Func<Connection, CancellationToken, Task> handler, Action<RemoteDevice?, Exception>? failed, CancellationToken cancellationToken)
     {
+        RemoteDevice? device = null;
         try
         {
             await using var connection = await Connection.OpenAsync(socket, isInitiator: false, Name, Identity, MaximumMessageSize, cancellationToken).ConfigureAwait(false);
+            device = connection.Device;
             await handler(connection, cancellationToken).ConfigureAwait(false);
             await connection.FinishAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
         }
 #pragma warning disable CA1031 // One connection's failure must not stop the listener.
-        catch (Exception)
+        catch (Exception exception)
 #pragma warning restore CA1031
         {
             socket.Dispose();
+            if (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                failed?.Invoke(device, exception);
+            }
         }
     }
 
@@ -146,7 +162,7 @@ public sealed class Communicator(ServiceType serviceType, string? name = null, D
     {
         if (!OperatingSystem.IsWindowsVersionAtLeast(10))
         {
-            throw new PlatformNotSupportedException(DnsServiceDiscovery.UnsupportedMessage);
+            throw new PlatformNotSupportedException("Advertising with Bonjour needs Windows 10 or later. Set HostOptions.Advertise to false, and connect to this device by its address.");
         }
         return await DnsServiceDiscovery.RegisterAsync(Name, ServiceType, port, txtRecord, cancellationToken).ConfigureAwait(false);
     }

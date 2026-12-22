@@ -92,6 +92,8 @@ struct ReconnectionTests {
     private let client = DeviceIdentity()
     private let serverTrusts = TrustedDevices(defaults: nil)
     private let clientTrusts = TrustedDevices(defaults: nil)
+    /// Every code that the server showed.
+    private let codes = Log<String>()
 
     /// Starts a server that trusts the client and echoes messages.
     ///
@@ -99,9 +101,10 @@ struct ReconnectionTests {
     private func startEcho(as identity: DeviceIdentity? = nil, port: UInt16? = nil, in group: inout ThrowingTaskGroup<Void, any Error>, onRefusal: @escaping @Sendable (any Error) -> Void = { _ in }) async throws -> UInt16 {
         let (ports, continuation) = AsyncStream.makeStream(of: UInt16.self)
         let host = PairingHost(trustedDevices: serverTrusts)
+        Self.record(host, in: codes)
         let communicator = Communicator(serviceType: "test", name: "Server", identity: identity ?? server)
         group.addTask {
-            try await communicator.publish(advertise: false, port: port, onStateChange: { state in
+            try await communicator.host(advertise: false, port: port, onStateChange: { state in
                 if case .ready(let port?) = state { continuation.yield(port) }
             }, handler: { connection in
                 do { try await host.admit(connection) } catch { onRefusal(error); throw error }
@@ -110,6 +113,15 @@ struct ReconnectionTests {
         }
         for await port in ports { return port }
         throw CancellationError()
+    }
+
+    /// Adds the codes that `host` shows from now on to `codes`.
+    private static func record(_ host: PairingHost, in codes: Log<String>) {
+        withObservationTracking {
+            host.requests.forEach { codes.append($0.code) }
+        } onChange: {
+            Task { @MainActor in record(host, in: codes) }
+        }
     }
 
     private func trustEachOther() {
@@ -149,13 +161,37 @@ struct ReconnectionTests {
             for round in 1...3 {
                 let next = try await connection.reconnect(using: clientTrusts, policy: quick)
                 #expect(next != connection)
-                #expect(next.peer?.identity == server.publicIdentity)
+                #expect(next.device?.identity == server.publicIdentity)
                 try await expectEcho("round \(round)", on: next)
                 relay.cut()
                 await #expect(throws: (any Error).self) { try await next.receive() }
                 connection = next
             }
             #expect(relay.accepted == 4)
+            group.cancelAll()
+        }
+    }
+
+    @Test("A connection that keeps dropping uses up the tries")
+    func keepsDropping() async throws {
+        try await withThrowingTaskGroup { group in
+            // The other app fails each time, so every new connection drops at once.
+            let port = try await startServer(in: &group) { _ in throw CocoaError(.fileNoSuchFile) }
+            let attempts = Log<Int>()
+            var connection = Connection(host: "127.0.0.1", port: port)
+            var policy = quick
+            policy.maximumAttempts = 4
+            await #expect(throws: ReconnectionError.keepsDropping) {
+                while true {
+                    do {
+                        while try await connection.receive() != nil {}
+                        Issue.record("The connection ended without an error.")
+                        return
+                    } catch where Connection.isDrop(error) {}
+                    connection = try await connection.reconnect(using: nil, policy: policy) { attempts.append($0) }
+                }
+            }
+            #expect(attempts.values == [1, 2, 3, 4])
             group.cancelAll()
         }
     }
@@ -259,11 +295,15 @@ struct ReconnectionTests {
             await #expect(throws: ReconnectionError.pairingNeeded) { try await dropped.reconnect(using: clientTrusts, policy: quick) }
             #expect(relay.accepted == 2)
             #expect(list.all.isEmpty)
-            if !byServer {
-                // The client left before it asked to pair, so the server never showed a code.
-                try await waitUntil { refusals.withLock { !$0.isEmpty } }
+            try await waitUntil { refusals.withLock { !$0.isEmpty } }
+            if byServer {
+                #expect(refusals.withLock { $0.first as? PairingError } == .notTrusted)
+            } else {
+                // The client left before it asked to pair.
                 #expect(refusals.withLock { $0.first as? ProtocolError } == .endedWithoutGoodbye)
             }
+            // Nobody asked for a code, so the server mustn't have made one.
+            #expect(codes.values.isEmpty)
             group.cancelAll()
         }
     }
@@ -329,8 +369,8 @@ struct ReconnectionTests {
 @MainActor
 @Suite("Reconnecting a session", .timeLimit(.minutes(1)))
 struct SessionReconnectionTests {
-    private let host = CommunicationSession(serviceType: "test", name: "Host", trustedDevices: TrustedDevices(defaults: nil))
-    private let guest = CommunicationSession(serviceType: "test", name: "Guest", trustedDevices: TrustedDevices(defaults: nil))
+    private let host = CommunicationSession(serviceType: "test", name: "Host", identity: DeviceIdentity(), trustedDevices: TrustedDevices(defaults: nil))
+    private let guest = CommunicationSession(serviceType: "test", name: "Guest", identity: DeviceIdentity(), trustedDevices: TrustedDevices(defaults: nil))
 
     private func hostPort() async throws -> UInt16 {
         host.startHosting()

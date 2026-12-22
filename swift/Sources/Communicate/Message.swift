@@ -11,7 +11,8 @@ public struct Message: Sendable, Hashable {
     public var contentType: UTType
     /// The message's bytes.
     public var content: Data
-    /// A name for the content, such as the file name of a file.
+    /// A name for the content, such as the file name of a file. A device can send any text as the
+    /// name, so use ``fileName`` to save a file.
     public var name: String?
     /// Extra key-value pairs for the app to use.
     public var metadata: [String: String]
@@ -77,10 +78,30 @@ extension Message {
 extension Message {
     /// The content as text, or `nil` if the content type is not text or the bytes are not UTF-8.
     ///
-    /// Types that conform to `public.text` include plain text, JSON, HTML and source code.
+    /// Types that conform to `public.text` include plain text, JSON, HTML and source code. Text files
+    /// count as text too, so check ``name`` first if your app treats files differently.
     public var text: String? {
         guard contentType.conforms(to: .text) else { return nil }
         return String(data: content, encoding: .utf8)
+    }
+
+    /// ``name`` without folders or characters that file names can't have, or `nil` if nothing is left.
+    ///
+    /// It can't lead out of the folder you save to, but a file with the same name may be there already.
+    public var fileName: String? {
+        // Scalars and not characters, because "\r\n" is one character, and so is "/" with an accent.
+        let last = (name ?? "").unicodeScalars.split(omittingEmptySubsequences: false) { $0 == "/" || $0 == "\\" }.last ?? []
+        var allowed = String.UnicodeScalarView()
+        for scalar in last {
+            let isForbidden = scalar.properties.generalCategory == .control || "<>:\"|?*".unicodeScalars.contains(scalar)
+            allowed.append(isForbidden ? "-" : scalar)
+        }
+        var result = String(allowed).trimmingCharacters(in: .whitespacesAndNewlines)
+        while result.last == "." || result.last == " " { result.removeLast() }
+        guard !result.isEmpty else { return nil }
+        // Windows opens a device instead of a file for these names, whatever their extension.
+        let isReserved = result.wholeMatch(of: /(?i)(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?/) != nil
+        return isReserved ? "_\(result)" : result
     }
 
     /// Whether the content is an image.
