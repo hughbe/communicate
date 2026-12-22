@@ -234,10 +234,11 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
 
         // Sending waits until the connection is open, which has no time limit of its own because
         // the network may not be available yet. The time limit starts after that.
-        switch role {
-        case .initiator: try await channel.send(hello + WireProtocol.frame(.handshake, try handshake.writeFirst()))
-        case .responder: try await channel.send(hello)
+        let greeting = switch role {
+        case .initiator: hello + WireProtocol.frame(.handshake, try handshake.writeFirst())
+        case .responder: hello
         }
+        try await channel.sendFirst(greeting)
 
         return try await withTimeout(WireProtocol.handshakeTimeout) { [handshake] in
             var handshake = handshake
@@ -522,6 +523,26 @@ public enum ConnectionError: Error, Sendable, Equatable, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .closed: "The connection is closed, so nothing more can be sent on it."
+        }
+    }
+}
+
+extension NetworkConnection<TCP> {
+    /// Sends the first bytes on a connection, which also starts it.
+    ///
+    /// The Network framework starts a connection in the background. If the send is cancelled before
+    /// that has happened, the send may never return, and if nothing else keeps the connection, the
+    /// framework may stop the app with "Neither nw nor nwGroup is initialized". This method keeps
+    /// the connection and passes the cancellation on only once the connection has started.
+    func sendFirst(_ content: Data) async throws {
+        let sending = Task { try await self.send(content) }
+        try await withTaskCancellationHandler {
+            try await sending.value
+        } onCancel: {
+            Task.detached {
+                while self.state == .setup { try? await Task.sleep(for: .milliseconds(5)) }
+                sending.cancel()
+            }
         }
     }
 }
