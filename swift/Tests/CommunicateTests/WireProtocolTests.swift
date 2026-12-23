@@ -17,7 +17,7 @@ struct WireProtocolTests {
                 captured.append(try await channel.receive(exactly: expected.count).content)
             }
             let connection = Connection(
-                NetworkConnection(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: port)!)) { WireProtocol.stack() },
+                Channel(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: port)!), using: WireProtocol.parameters()),
                 role: .initiator,
                 localName: "A",
                 identity: try DeviceIdentity(secretRepresentation: Data(hex: vectors.handshake.initiatorIdentity)),

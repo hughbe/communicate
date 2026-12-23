@@ -111,17 +111,15 @@ struct RobustnessTests {
 /// Runs two sessions against each other over Bonjour on this machine.
 @Suite("Abandoned connections", .timeLimit(.minutes(1)))
 struct AbandonedConnectionTests {
-    /// Without the wait in `sendFirst`, about one in ten of these sends never returns, and on
-    /// macOS 26 the Network framework may stop the app.
     @Test("A connection that is given up before it starts doesn't get stuck")
     func cancelledBeforeStarting() async throws {
         var stuck = 0
         for _ in 0..<300 {
             // Nothing answers at this address, so the send can end only by being cancelled.
-            let channel = NetworkConnection(to: .hostPort(host: "127.0.0.2", port: 9)) { TCP() }
+            let channel = Channel(to: .hostPort(host: "127.0.0.2", port: 9))
             let (ended, continuation) = AsyncStream.makeStream(of: Bool.self)
             let sending = Task {
-                try? await channel.sendFirst(Data([1]))
+                try? await channel.send(Data([1]))
                 continuation.yield(true)
             }
             sending.cancel()
@@ -138,6 +136,80 @@ struct AbandonedConnectionTests {
             if stuck == 3 { break }
         }
         #expect(stuck == 0)
+    }
+
+    @Test("A connection tries again if its local port is in use")
+    func localPortInUse() async throws {
+        try await withThrowingTaskGroup { group in
+            let port = try await startRawServer(in: &group) { channel in
+                try await channel.send(try await channel.receive(exactly: 1).content)
+            }
+            // Take a port, so that connecting from it fails until it is free.
+            let holder = socket(AF_INET, SOCK_STREAM, 0)
+            var address = sockaddr_in()
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_addr.s_addr = inet_addr("127.0.0.1")
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            withUnsafeMutablePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    #expect(bind(holder, $0, length) == 0 && getsockname(holder, $0, &length) == 0)
+                }
+            }
+            let parameters = NWParameters.tcp
+            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .init(rawValue: UInt16(bigEndian: address.sin_port))!)
+            let channel = Channel(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: port)!), using: parameters)
+            let states = Log<Channel.State>()
+            channel.onStateChange { states.append($0) }
+            async let echo = {
+                try await channel.send(Data([7]))
+                return try await channel.receive(exactly: 1).content
+            }()
+            try await Task.sleep(for: .milliseconds(350))
+            #expect(!states.values.contains(.ready))
+            close(holder)
+            #expect(try await echo == Data([7]))
+            #expect(!states.values.contains { if case .waiting = $0 { true } else { false } })
+            group.cancelAll()
+        }
+    }
+
+    /// With `NetworkConnection` instead of ``Channel``, this stops the test run instead of failing.
+    @Test("Using a connection after it was cancelled doesn't crash", arguments: [true, false])
+    func usedAfterCancelling(cancelsFirst: Bool) async throws {
+        let ends = Atomic(0)
+        // More would find a crash more often, but the system keeps the port of each one for 30 seconds.
+        let count = 800
+        try await withThrowingTaskGroup { group in
+            let port = try await startRawServer(in: &group) { channel in
+                defer { ends.add(1, ordering: .relaxed) }
+                while try await !channel.receive(atLeast: 1, atMost: 100).content.isEmpty {
+                    try await channel.send(Data([2]))
+                }
+            }
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0..<4 {
+                    group.addTask {
+                        for _ in 0..<count / 4 {
+                            let channel = Channel(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: port)!))
+                            try? await channel.send(Data([1]))
+                            _ = try? await channel.receive(atLeast: 1, atMost: 1)
+                            let receiving = Task { _ = try? await channel.receive(atLeast: 1, atMost: 100) }
+                            if !cancelsFirst { try? await Task.sleep(for: .milliseconds(2)) }
+                            receiving.cancel()
+                            await receiving.value
+                            // The connection is closed, so these end at once even though nothing cancels them.
+                            await #expect(throws: (any Error).self) { try await channel.send(Data([3])) }
+                            await #expect(throws: (any Error).self) { try await channel.receive(atLeast: 1, atMost: 100) }
+                        }
+                    }
+                }
+            }
+            // The other side sees each one close.
+            let limit = ContinuousClock.now + .seconds(5)
+            while ends.load(ordering: .relaxed) < count, ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(10)) }
+            group.cancelAll()
+        }
+        #expect(ends.load(ordering: .relaxed) == count)
     }
 }
 

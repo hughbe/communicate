@@ -116,25 +116,14 @@ public struct Communicator: Sendable {
         onConnectionError: (@Sendable (RemoteDevice?, any Error) -> Void)? = nil,
         handler: @escaping @Sendable (Connection) async throws -> Void
     ) async throws {
-        var parameters = NWParametersBuilder<TCP>.parameters { WireProtocol.stack() }
-        if let port, let localPort = NWEndpoint.Port(rawValue: port) {
-            parameters = parameters.localPort(localPort)
-        }
-        let provider = BonjourListenerProvider.bonjour(
-            name: name,
-            type: serviceType.bonjourType,
-            domain: serviceType.domain,
-            txtRecord: txtRecord.isEmpty ? nil : NWTXTRecord(txtRecord)
-        )
-        let listener = advertise
-            ? try NetworkListener(for: provider, using: parameters)
-            : try NetworkListener(using: parameters)
-        if let onStateChange {
-            listener.onStateUpdate { listener, state in
-                onStateChange(HostingState(state, port: listener.port?.rawValue))
-            }
-        }
-        try await listener.run { channel in
+        var service = NWListener.Service(name: name, type: serviceType.bonjourType, domain: serviceType.domain)
+        if !txtRecord.isEmpty { service.txtRecordObject = NWTXTRecord(txtRecord) }
+        try await listen(
+            on: port.flatMap { NWEndpoint.Port(rawValue: $0) } ?? .any,
+            service: advertise ? .some(service) : nil,
+            using: WireProtocol.parameters(),
+            onStateChange: { state, port in onStateChange?(HostingState(state, port: port?.rawValue)) }
+        ) { channel in
             let connection = Connection(
                 channel,
                 role: .responder,
@@ -202,7 +191,7 @@ public struct Communicator: Sendable {
 }
 
 extension Communicator.HostingState {
-    init(_ state: NetworkListener<TCP>.State, port: UInt16?) {
+    init(_ state: NWListener.State, port: UInt16?) {
         switch state {
         case .setup: self = .setup
         case .waiting(let error): self = .waiting(error)

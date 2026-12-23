@@ -261,20 +261,20 @@ struct EncryptedConnectionTests {
         change: @escaping @Sendable (Data) -> Data
     ) async throws -> UInt16 {
         try await startRawServer(in: &group) { client in
-            let server = NetworkConnection(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: port)!)) { TCP() }
+            let server = Channel(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: port)!))
             try await withThrowingTaskGroup { directions in
                 directions.addTask {
                     while true {
                         let received = try await client.receive(atLeast: 1, atMost: 1 << 16)
-                        try await server.send(change(received.content), endOfStream: received.metadata.endOfStream)
-                        if received.metadata.endOfStream { return }
+                        try await server.send(change(received.content), endOfStream: received.endOfStream)
+                        if received.endOfStream { return }
                     }
                 }
                 directions.addTask {
                     while true {
                         let received = try await server.receive(atLeast: 1, atMost: 1 << 16)
-                        try await client.send(received.content, endOfStream: received.metadata.endOfStream)
-                        if received.metadata.endOfStream { return }
+                        try await client.send(received.content, endOfStream: received.endOfStream)
+                        if received.endOfStream { return }
                     }
                 }
                 try await directions.waitForAll()

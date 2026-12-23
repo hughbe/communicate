@@ -17,14 +17,15 @@ func rawFrame(_ type: Int, _ value: Data) -> Data {
 func startRawServer(
     in group: inout ThrowingTaskGroup<Void, any Error>,
     isolation: isolated (any Actor)? = #isolation,
-    handler: @escaping @Sendable (NetworkConnection<TCP>) async throws -> Void
+    handler: @escaping @Sendable (Channel) async throws -> Void
 ) async throws -> UInt16 {
     let (ports, continuation) = AsyncStream.makeStream(of: UInt16.self)
-    let listener = try NetworkListener(using: .parameters { TCP() })
-    listener.onStateUpdate { listener, state in
-        if state == .ready, let port = listener.port?.rawValue { continuation.yield(port) }
+    group.addTask {
+        defer { continuation.finish() }
+        try await listen(onStateChange: { state, port in
+            if state == .ready, let port { continuation.yield(port.rawValue) }
+        }, handler: handler)
     }
-    group.addTask { try await listener.run(handler) }
     for await port in ports { return port }
     throw CancellationError()
 }
@@ -50,13 +51,17 @@ func startServer(
 
 /// Reads everything a raw connection receives until the other side ends its stream. A
 /// Communicate connection only ends its stream after both sides have said goodbye.
-func readAll(_ channel: NetworkConnection<TCP>) async throws -> Data {
+func readAll(_ channel: Channel) async throws -> Data {
     var data = Data()
     while true {
         let received = try await channel.receive(atLeast: 1, atMost: 1 << 20)
         data.append(received.content)
-        if received.metadata.endOfStream { return data }
+        if received.endOfStream { return data }
     }
+}
+
+extension Channel {
+    func receive(exactly count: Int) async throws -> Received { try await receive(atLeast: count, atMost: count) }
 }
 
 /// Collects values reported from other tasks.
