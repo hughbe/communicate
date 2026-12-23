@@ -32,7 +32,7 @@ public struct Communicator: Sendable {
     /// The name other devices see, in Bonjour and on each connection.
     public var name: String
     /// The key that proves who this device is on each connection. Pass one from
-    /// ``DeviceIdentity/stored(in:)`` if other devices should recognize this one next time the
+    /// ``DeviceIdentity/stored(in:whileLocked:)`` if other devices should recognize this one next time the
     /// app runs.
     public var identity: DeviceIdentity
     /// The largest message content this side accepts, in bytes. A connection to a device that

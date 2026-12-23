@@ -154,7 +154,7 @@ public final class CommunicationSession {
     ///   - serviceType: The Bonjour service type to advertise and browse for.
     ///   - name: The name other devices see. Defaults to this device's network name.
     ///   - identity: The key that proves who this device is. Pass one from
-    ///     `DeviceIdentity.stored(in:)`. If it is a new one each time the app runs, the user has to
+    ///     `DeviceIdentity.stored(in:whileLocked:)`. If it is a new one each time the app runs, the user has to
     ///     type a code each time.
     ///   - trustedDevices: The devices that can connect without a code. Devices that pair are added.
     ///   - maximumMessageSize: The largest message content this side accepts, in bytes.
