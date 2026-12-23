@@ -83,16 +83,20 @@ enum WireProtocol {
         return encoder
     }
 
-    /// The protocol stack, for listeners and connections. Framing happens in ``Connection``
+    /// The network settings for listeners and connections. Framing happens in ``Connection``
     /// rather than in a Network framework framer, so that a connection can end its stream
     /// without writing a frame.
     ///
     /// TCP keepalive notices within about 25 seconds when the other device has left the network
     /// without closing the connection, which would otherwise look like silence.
-    static func stack() -> TCP {
-        TCP()
-            .noDelay(true)
-            .keepalive(idleTimeInSeconds: 10, count: 3, intervalInSeconds: 5)
+    static func parameters() -> NWParameters {
+        let options = NWProtocolTCP.Options()
+        options.noDelay = true
+        options.enableKeepalive = true
+        options.keepaliveIdle = 10
+        options.keepaliveCount = 3
+        options.keepaliveInterval = 5
+        return NWParameters(tls: nil, tcp: options)
     }
 
     /// Encodes a whole frame: the type, the value's length as a big-endian `UInt32`, and the value.

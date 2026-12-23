@@ -53,7 +53,7 @@ private final class Relay: Sendable {
     func unblock() { state.withLock { $0.isBlocked = false } }
     func redirect(to target: UInt16) { state.withLock { $0.target = target } }
 
-    private func carry(_ client: NetworkConnection<TCP>) async throws {
+    private func carry(_ client: Channel) async throws {
         let (cut, continuation) = AsyncStream.makeStream(of: Void.self)
         let target = state.withLock { state -> UInt16? in
             state.accepted += 1
@@ -62,7 +62,7 @@ private final class Relay: Sendable {
             return state.target
         }
         guard let target else { return }
-        let server = NetworkConnection(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: target)!)) { TCP() }
+        let server = Channel(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: target)!))
         await withTaskGroup { group in
             group.addTask {
                 async let up: Void = Self.pipe(client, server)
@@ -75,10 +75,10 @@ private final class Relay: Sendable {
         }
     }
 
-    private static func pipe(_ source: NetworkConnection<TCP>, _ destination: NetworkConnection<TCP>) async {
+    private static func pipe(_ source: Channel, _ destination: Channel) async {
         while let received = try? await source.receive(atLeast: 1, atMost: 65536), !Task.isCancelled {
-            try? await destination.send(received.content, endOfStream: received.metadata.endOfStream)
-            if received.metadata.endOfStream || received.content.isEmpty { return }
+            try? await destination.send(received.content, endOfStream: received.endOfStream)
+            if received.endOfStream || received.content.isEmpty { return }
         }
     }
 }

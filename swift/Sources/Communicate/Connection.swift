@@ -26,7 +26,7 @@ import Synchronization
 /// ```
 public final class Connection: Sendable, Identifiable, Hashable, CustomStringConvertible {
     /// The state of the underlying network connection.
-    public typealias State = NetworkChannel<TCP>.State
+    public typealias State = NWConnection.State
 
     /// What the handshake produced.
     private struct Session: Sendable {
@@ -50,7 +50,7 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     /// If this connection replaced one that dropped, the number of the try that made it and when it did.
     let reopened = Mutex<(attempt: Int, time: ContinuousClock.Instant)?>(nil)
 
-    private let channel: NetworkConnection<TCP>
+    private let channel: Channel
     private let opening: Task<Session, any Error>
     private let nextMessageID = Mutex<UInt32>(1)
     private let closing = Mutex(ClosingState())
@@ -90,7 +90,7 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     }
 
     init(
-        _ channel: NetworkConnection<TCP>,
+        _ channel: Channel,
         role: NoiseHandshake<NoiseP256>.Role,
         localName: String,
         identity: DeviceIdentity,
@@ -107,7 +107,7 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
         stateUpdates = stream
         let (unreachable, unreachableContinuation) = AsyncStream.makeStream(of: NWError.self, bufferingPolicy: .bufferingNewest(1))
         self.unreachable = unreachable
-        channel.onStateUpdate { _, state in
+        channel.onStateChange { state in
             continuation.yield(state)
             switch state {
             case .waiting(let error):
@@ -148,7 +148,7 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
         maximumMessageSize: Int = Communicator.defaultMaximumMessageSize
     ) {
         self.init(
-            NetworkConnection(to: endpoint) { WireProtocol.stack() },
+            Channel(to: endpoint, using: WireProtocol.parameters()),
             role: .initiator,
             localName: localName,
             identity: identity,
@@ -221,7 +221,7 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
 
     /// Exchanges hellos, runs the handshake and returns the keys for the rest of the connection.
     private static func shakeHands(
-        on channel: NetworkConnection<TCP>,
+        on channel: Channel,
         role: NoiseHandshake<NoiseP256>.Role,
         localName: String,
         identity: DeviceIdentity,
@@ -238,7 +238,7 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
         case .initiator: hello + WireProtocol.frame(.handshake, try handshake.writeFirst())
         case .responder: hello
         }
-        try await channel.sendFirst(greeting)
+        try await channel.send(greeting)
 
         return try await withTimeout(WireProtocol.handshakeTimeout) { [handshake] in
             var handshake = handshake
@@ -281,17 +281,15 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     }
 
     /// Reads one frame that isn't encrypted.
-    private static func readFrame(from channel: NetworkConnection<TCP>) async throws -> (WireProtocol.FrameType, Data) {
+    private static func readFrame(from channel: Channel) async throws -> (WireProtocol.FrameType, Data) {
         let prefix = WireProtocol.FramePrefix(try await readExactly(WireProtocol.framePrefixLength, from: channel))!
         try prefix.check()
         return (prefix.type, prefix.length == 0 ? Data() : try await readExactly(prefix.length, from: channel))
     }
 
-    private static func readExactly(_ count: Int, from channel: NetworkConnection<TCP>) async throws -> Data {
+    private static func readExactly(_ count: Int, from channel: Channel) async throws -> Data {
         let received = try await channel.receive(atLeast: count, atMost: count)
         guard received.content.count == count else {
-            // A cancelled receive also returns less than was asked for.
-            try Task.checkCancellation()
             throw ProtocolError.endedWithoutGoodbye
         }
         return received.content
@@ -388,9 +386,7 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
     private func readToEndOfStream() async -> Bool {
         while !receiving.state.withLock({ $0.reachedEndOfStream }) {
             guard let received = try? await channel.receive(atLeast: 1, atMost: 64 * 1024) else { return false }
-            if received.metadata.endOfStream { return true }
-            // A cancelled receive returns nothing.
-            if received.content.isEmpty { return false }
+            if received.endOfStream { return true }
         }
         return true
     }
@@ -442,13 +438,11 @@ public final class Connection: Sendable, Identifiable, Hashable, CustomStringCon
 
             let received = try await channel.receive(atLeast: 1, atMost: 256 * 1024)
             guard !received.content.isEmpty else {
-                // A cancelled receive also returns nothing.
-                try Task.checkCancellation()
                 throw ProtocolError.endedWithoutGoodbye
             }
             receiving.state.withLock {
                 $0.decoder?.add(received.content)
-                $0.reachedEndOfStream = received.metadata.endOfStream
+                $0.reachedEndOfStream = received.endOfStream
             }
         }
     }
@@ -523,26 +517,6 @@ public enum ConnectionError: Error, Sendable, Equatable, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .closed: "The connection is closed, so nothing more can be sent on it."
-        }
-    }
-}
-
-extension NetworkConnection<TCP> {
-    /// Sends the first bytes on a connection, which also starts it.
-    ///
-    /// The Network framework starts a connection in the background. If the send is cancelled before
-    /// that has happened, the send may never return, and if nothing else keeps the connection, the
-    /// framework may stop the app with "Neither nw nor nwGroup is initialized". This method keeps
-    /// the connection and passes the cancellation on only once the connection has started.
-    func sendFirst(_ content: Data) async throws {
-        let sending = Task { try await self.send(content) }
-        try await withTaskCancellationHandler {
-            try await sending.value
-        } onCancel: {
-            Task.detached {
-                while self.state == .setup { try? await Task.sleep(for: .milliseconds(5)) }
-                sending.cancel()
-            }
         }
     }
 }

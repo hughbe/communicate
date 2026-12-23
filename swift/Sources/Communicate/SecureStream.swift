@@ -56,7 +56,7 @@ final class RecordWriter: Sendable {
     private let items: AsyncStream<Item>.Continuation
     private let task: Task<Void, Never>
 
-    init(channel: NetworkConnection<TCP>, cipher: NoiseCipher) {
+    init(channel: Channel, cipher: NoiseCipher) {
         let (stream, continuation) = AsyncStream.makeStream(of: Item.self)
         items = continuation
         task = Task {

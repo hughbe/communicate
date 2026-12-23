@@ -178,7 +178,7 @@ struct LoopbackTests {
             #expect(failures.values[0].1 is CocoaError)
 
             // Something that isn't a communicator.
-            let stranger = NetworkConnection(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: port)!)) { TCP() }
+            let stranger = Channel(to: .hostPort(host: "127.0.0.1", port: .init(rawValue: port)!))
             try await stranger.send(Data("GET / HTTP/1.1\r\n\r\n".utf8))
             try await waitUntil { failures.values.count == 3 }
             #expect(failures.values[2].0 == nil)

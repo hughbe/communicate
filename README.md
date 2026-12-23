@@ -41,7 +41,7 @@ for try await peers in communicator.browse() {
 - Automatic reconnecting when a connection drops, to the same device and without a new code.
 - Large messages are sent in 256 KiB chunks. The receiver can report progress, and messages
   sent from several tasks at once are interleaved so a short one doesn't wait behind a file.
-- Built on the async Network framework APIs, with Swift 6 strict concurrency.
+- Built on Apple's Network framework, with Swift 6 strict concurrency.
 - `CommunicateUI` adds an `@Observable` session and SwiftUI views.
 - A .NET library for Windows that talks to the Swift package.
 
