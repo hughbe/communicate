@@ -34,7 +34,10 @@ public struct PairingCodeEntry: View {
                 .frame(maxWidth: 200)
                 .focused($isFocused)
                 .disabled(prompt.isChecking)
-                #if os(iOS) || os(visionOS)
+                #if os(iOS)
+                // On an iPad, the number pad is a popover that covers part of this view.
+                .keyboardType(UIDevice.current.userInterfaceIdiom == .pad ? .numbersAndPunctuation : .numberPad)
+                #elseif os(visionOS)
                 .keyboardType(.numberPad)
                 #endif
                 .onSubmit(submit)

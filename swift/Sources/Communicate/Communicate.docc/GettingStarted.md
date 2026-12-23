@@ -175,7 +175,7 @@ let communicator = Communicator(
 let trustedDevices = TrustedDevices()
 ```
 
-``DeviceIdentity/stored(in:)`` throws a ``KeychainError`` if the app can't use the keychain. If you save
+``DeviceIdentity/stored(in:whileLocked:)`` throws a ``KeychainError`` if the app can't use the keychain. If you save
 the identity yourself instead, for example in a command-line program, keep
 ``DeviceIdentity/secretRepresentation`` where only the user can read it, because anyone who has it can
 pretend to be this device.

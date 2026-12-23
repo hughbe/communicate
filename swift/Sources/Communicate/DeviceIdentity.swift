@@ -8,7 +8,7 @@ import Security
 /// recognize a device later, save its public identity after checking who it belongs to. Pairing
 /// with a ``PairingHost`` does both.
 ///
-/// Use the same identity each time the app runs. ``stored(in:)`` creates one the first time and
+/// Use the same identity each time the app runs. ``stored(in:whileLocked:)`` creates one the first time and
 /// keeps it in the keychain. An identity made with ``init()`` lasts only as long as you keep it.
 public struct DeviceIdentity: Sendable {
     let key: P256.KeyAgreement.PrivateKey
@@ -36,11 +36,17 @@ public struct DeviceIdentity: Sendable {
 
     /// The identity saved in the keychain under `service`. The first call creates it.
     ///
-    /// The identity can be read only while the device is unlocked, and it doesn't move to other
-    /// devices with a backup.
+    /// The identity doesn't move to other devices with a backup. By default it can be read only while the
+    /// device is unlocked.
     ///
+    /// - Parameters:
+    ///   - service: A name for the identity, such as the app's bundle ID.
+    ///   - whileLocked: Whether the identity must also be readable while the device is locked, once the
+    ///     user has unlocked it after it started. Pass `true` if the app connects in the background. This
+    ///     also changes an identity that is already saved, and it stays that way. It has no effect on a
+    ///     Mac, where the keychain stays open while the screen is locked.
     /// - Throws: ``KeychainError`` if the keychain can't be used.
-    public static func stored(in service: String) throws -> DeviceIdentity {
+    public static func stored(in service: String, whileLocked: Bool = false) throws -> DeviceIdentity {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -55,12 +61,22 @@ public struct DeviceIdentity: Sendable {
             default: throw KeychainError(status: status)
             }
         }
-        if let saved = try load() { return saved }
+        if let saved = try load() {
+            #if !os(macOS)
+            if whileLocked {
+                let change = [kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+                let status = SecItemUpdate(query as CFDictionary, change as CFDictionary)
+                guard status == errSecSuccess else { throw KeychainError(status: status) }
+            }
+            #endif
+            return saved
+        }
 
         let identity = DeviceIdentity()
         let status = SecItemAdd(query.merging([
             kSecValueData as String: identity.secretRepresentation,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            kSecAttrAccessible as String: whileLocked
+                ? kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly : kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
         ]) { $1 } as CFDictionary, nil)
         // Another part of the app may have created it since the first look.
         if status == errSecDuplicateItem, let saved = try load() { return saved }
